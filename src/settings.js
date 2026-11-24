@@ -75,7 +75,8 @@ function updateControls() {
   for (const button of document.querySelectorAll('button')) button.disabled = busy;
   $('add-bot').disabled = $('empty-add').disabled = busy || !loaded || !!editor || view.config.bots.length >= 32;
   for (const button of $('bots').querySelectorAll('button')) button.disabled = busy || !!editor;
-  $('save-binding').disabled = busy || !editor || !availablePartner(selectedPartner()) || !$('binding-name').value.trim();
+  $('save-binding').disabled = busy || !editor || !$('binding-name').value.trim() ||
+    (editor.mode !== 'rename' && !availablePartner(selectedPartner()));
 }
 async function run(fn) {
   if (busy || disposed) return;
@@ -155,18 +156,15 @@ function render() {
       });
     }
     if (!bot.companionId) add(actions, state?.connected && state.status === 'paused' ? '选择伙伴' : '继续扫码',
-      () => state?.connected && state.status === 'paused' ? openBinding(bot.id, true) : beginLogin(bot.id), 'primary');
+      () => state?.connected && state.status === 'paused' ? openBinding(bot.id, 'choose') : beginLogin(bot.id), 'primary');
     else {
       if (state?.connected) add(actions, bot.enabled ? '暂停聊天' : '恢复聊天', async () => {
         view = await request('upsert_binding', { id: bot.id, name: bot.name, companion_id: bot.companionId, enabled: !bot.enabled }); render();
         notice(bot.enabled ? `“${bot.name}”已暂停，登录已保留。` : `“${bot.name}”已恢复聊天。`);
       }, 'primary');
       else add(actions, '扫码登录', () => beginLogin(bot.id), 'primary');
-      if (!projectMode(bot)) add(actions, '编辑 Bot', () => openBinding(bot.id, false));
-      else add(actions, '修改名称', async () => {
-        const name = prompt('Bot 名称', bot.name); if (name === null || !name.trim()) return;
-        view = await request('upsert_binding', { id: bot.id, name: name.trim(), companion_id: bot.companionId, enabled: bot.enabled }); render();
-      });
+      if (!projectMode(bot)) add(actions, '编辑 Bot', () => openBinding(bot.id, 'edit'));
+      else add(actions, '修改名称', () => openBinding(bot.id, 'rename'));
       if (!projectMode(bot) && guideState === 'ready' && view.bindingGuides?.find(item => item.id === bot.id)?.updateAvailable)
         add(actions, '更新伙伴说明', async () => {
           view = await request('prepare_binding', { id: bot.id }); render();
@@ -202,7 +200,7 @@ function render() {
     manage.append(management); box.append(manage); $('bots').append(box);
   }
   if (editor && !view.config.bots.some(bot => bot.id === editor.id)) hideEditor();
-  if (editor && editor.mode !== 'login') renderPartners();
+  if (editor?.mode === 'choose' || editor?.mode === 'edit') renderPartners();
   updateControls();
 }
 function renderPartners(selected = selectedPartner()) {
@@ -229,17 +227,22 @@ function showEditor() {
   $('editor').hidden = false; $('empty-state').hidden = true;
   $('editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
-function openBinding(id, onboarding) {
+function openBinding(id, mode) {
   const bot = view.config.bots.find(bot => bot.id === id); if (!bot) throw new Error('这个 Bot 已被删除，请刷新状态。');
-  loginGeneration++; editor = { id, mode: onboarding ? 'choose' : 'edit' };
-  $('editor-title').textContent = onboarding ? '登录成功，选择伙伴' : `编辑 ${bot.name}`;
+  const onboarding = mode === 'choose', renaming = mode === 'rename';
+  loginGeneration++; editor = { id, mode };
+  $('editor-title').textContent = onboarding ? '登录成功，选择伙伴' : renaming ? '修改 Bot 名称' : `编辑 ${bot.name}`;
   $('close-editor').textContent = onboarding ? '稍后选择' : '取消编辑';
   $('setup-steps').hidden = !onboarding; $('step-login').removeAttribute('aria-current'); $('step-partner').setAttribute('aria-current', 'step');
   $('login').hidden = true; $('qr').hidden = true; $('qr').removeAttribute('src'); $('binding-form').hidden = false;
   $('binding-name').value = bot.name;
-  $('binding-intro').textContent = onboarding ? '微信登录已安全保存。给 Bot 起个名字，选一位伙伴，就能开始聊天。' : '修改名称或回答伙伴，保存后生效。';
-  $('save-binding').textContent = onboarding ? '开始聊天' : '保存修改';
-  renderPartners(bot.companionId); showEditor(); render(); $('binding-name').focus();
+  $('binding-partner').hidden = renaming;
+  $('binding-intro').textContent = onboarding ? '微信登录已安全保存。给 Bot 起个名字，选一位伙伴，就能开始聊天。' :
+    renaming ? '只修改显示名称，不影响微信登录或回答方式。' : '修改名称或回答伙伴，保存后生效。';
+  $('save-binding').textContent = onboarding ? '开始聊天' : renaming ? '保存名称' : '保存修改';
+  if (renaming) { $('partners').replaceChildren(); notice(); }
+  else renderPartners(bot.companionId);
+  showEditor(); render(); $('binding-name').focus();
 }
 async function beginLogin(id) {
   const bot = view.config.bots.find(bot => bot.id === id); if (!bot) throw new Error('这个 Bot 已被删除，请刷新状态。');
@@ -271,7 +274,7 @@ async function pollLogin(id, generation) {
       if (['connected', 'paused'].includes(result.status) && result.connected) {
         await refresh(); if (generation !== loginGeneration || disposed) return;
         const bot = view.config.bots.find(item => item.id === id);
-        if (!bot?.companionId) { openBinding(id, true); notice('登录成功，请选择一位回答伙伴。'); }
+        if (!bot?.companionId) { openBinding(id, 'choose'); notice('登录成功，请选择一位回答伙伴。'); }
         else { hideEditor(); render(); notice(bot.enabled ? `“${bot.name}”登录成功，可以在微信聊天了。` : `“${bot.name}”登录成功，点击“恢复聊天”即可开始。`); }
         return;
       }
@@ -317,11 +320,19 @@ $('default-project').onchange = () => run(async () => {
 });
 $('binding-name').oninput = updateControls;
 $('binding-form').onsubmit = event => {
-  event.preventDefault(); void run(async () => {
-    const bot = view.config.bots.find(item => item.id === editor?.id), companionId = selectedPartner(), onboarding = editor?.mode === 'choose';
-    if (!bot || !availablePartner(companionId)) throw new Error('请选择一位可用且未绑定其他 Bot 的伙伴。');
-    if (onboarding && (!botState(bot.id)?.connected || botState(bot.id)?.status !== 'paused')) throw new Error('微信登录尚未保存，请先完成扫码登录。');
+  event.preventDefault(); return run(async () => {
+    const bot = view.config.bots.find(item => item.id === editor?.id);
+    if (!bot) throw new Error('这个 Bot 已被删除，请刷新状态。');
     const name = $('binding-name').value.trim(); if (!name) throw new Error('请填写 Bot 名称。');
+    if (editor.mode === 'rename') {
+      const result = await request('rename_bot', { id: bot.id, name });
+      view.config = result.config;
+      hideEditor(); render(); notice(`“${name}”已保存。`);
+      return;
+    }
+    const companionId = selectedPartner(), onboarding = editor.mode === 'choose';
+    if (!availablePartner(companionId)) throw new Error('请选择一位可用且未绑定其他 Bot 的伙伴。');
+    if (onboarding && (!botState(bot.id)?.connected || botState(bot.id)?.status !== 'paused')) throw new Error('微信登录尚未保存，请先完成扫码登录。');
     const result = await request('upsert_binding', { id: bot.id, name, companion_id: companionId, enabled: onboarding ? true : bot.enabled });
     view = result;
     if (view.recoveryError) { render(); notice(view.recoveryError.message, true); return; }
@@ -345,7 +356,7 @@ $('refresh-partners').onclick = () => run(async () => { await refresh(); notice(
 $('retry-save').onclick = () => run(async () => {
   view = await request('retry_save'); render();
   const bot = view.config.bots.find(item => item.id === editor?.id);
-  if (editor?.mode === 'login' && bot && !bot.companionId && botState(bot.id)?.connected && botState(bot.id)?.status === 'paused') openBinding(bot.id, true);
+  if (editor?.mode === 'login' && bot && !bot.companionId && botState(bot.id)?.connected && botState(bot.id)?.status === 'paused') openBinding(bot.id, 'choose');
   notice('登录记录已安全保存。');
 });
 $('retry-connection').onclick = () => run(async () => { view = await request('retry_connection'); render(); });

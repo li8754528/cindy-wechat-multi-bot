@@ -138,11 +138,11 @@ async function snapshot() {
   catch (err) { capabilityError = { code: err.code ?? 'TARGET_UNAVAILABLE', message: '伙伴列表不可用，仍可停用或删除已有绑定。' }; }
   const bindingGuides = [];
   for (const bot of config.bots) if (!botProjectMode(bot, config.execution)) bindingGuides.push(await guides.refresh(bot));
-  return { plugin: { id: 'wechat-companion', name: '微信伙伴', version: '0.4.4' }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map(bot => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), recoveryError, capabilityError, storageWarning: store.lastWarning };
+  return { plugin: { id: 'wechat-companion', name: '微信伙伴', version: '0.4.5' }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map(bot => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), recoveryError, capabilityError, storageWarning: store.lastWarning };
 }
 async function command(action, args = {}, msg) {
   await loadConfig();
-  if (!['save_bot_route', 'retry_connection', 'pick_project', 'list_projects', 'pick_model', 'save_execution', 'clear_memory', 'list_bindings'].includes(action)) await init();
+  if (!['rename_bot', 'save_bot_route', 'retry_connection', 'pick_project', 'list_projects', 'pick_model', 'save_execution', 'clear_memory', 'list_bindings'].includes(action)) await init();
   switch (action) {
     case 'retry_connection': startupError = null; restoreWanted = true; void init().catch(() => {}); return snapshot();
     case 'list_projects': return cindy.targets.list({ targetKind: 'project' });
@@ -242,6 +242,18 @@ async function command(action, args = {}, msg) {
       const bot = { id, name: `微信 Bot ${index}`, companionId: executionReady(config.execution) ? `project-${id}` : '', enabled: executionReady(config.execution) };
       return { ...await save({ bots: [...config.bots, bot] }), addedBotId: bot.id };
     }
+    case 'rename_bot': {
+      const bot = config.bots.find(item => item.id === args.id);
+      if (!bot) fail('BOT_NOT_FOUND', '这个 Bot 已被删除，请刷新状态。');
+      const name = typeof args.name === 'string' ? args.name.trim() : '';
+      if (!name || name.length > 60) fail('INVALID_CONFIG', '请填写 Bot 名称，最多 60 个字符。');
+      if (name === bot.name) return { config };
+      // Display names do not affect routing or the worker's connection state.
+      const next = { ...config, bots: config.bots.map(item => item.id === bot.id ? { ...item, name } : item) };
+      await writeConfig(next);
+      config = next;
+      return { config };
+    }
     case 'upsert_binding': {
       const previous = config.bots.find(bot => bot.id === args.id);
       const bot = { ...previous, id: args.id, name: args.name, companionId: args.companion_id, enabled: args.enabled ?? previous?.enabled ?? false };
@@ -275,7 +287,7 @@ function controlled(action, args, msg) {
 }
 channel.onmessage = async ({ data }) => {
   if (data?.type !== 'ui-request' || typeof data.id !== 'string') return;
-  if (!['save_bot_route', 'retry_connection', 'pick_project', 'clear_memory', 'list_projects', 'pick_model', 'save_execution', 'list_bindings', 'save_config', 'prepare_binding', 'add_bot', 'upsert_binding', 'delete_binding', 'begin_login', 'check_login', 'disconnect_bot', 'cancel_login', 'retry_save'].includes(data.action)) return;
+  if (!['rename_bot', 'save_bot_route', 'retry_connection', 'pick_project', 'clear_memory', 'list_projects', 'pick_model', 'save_execution', 'list_bindings', 'save_config', 'prepare_binding', 'add_bot', 'upsert_binding', 'delete_binding', 'begin_login', 'check_login', 'disconnect_bot', 'cancel_login', 'retry_save'].includes(data.action)) return;
   if (!uiCalls.has(data.id)) {
     const pending = controlled(data.action, data.args, { mobilePageId: data.mobilePageId }).then(result => ({ ok: true, result }),
       error => ({ ok: false, code: error.code ?? 'PLUGIN_FAILED', message: error.code ? error.message : '插件请求失败，请稍后重试。' }));

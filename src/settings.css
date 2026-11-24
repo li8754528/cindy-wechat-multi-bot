@@ -48,6 +48,7 @@ label[for=binding-name] { display: block; margin-bottom: 5px; font-weight: 600; 
 .partner-name { font-weight: 600; }
 .partner-info .muted { font-size: 12px; }
 #partner-hint { margin: 10px 0 16px; }
+#binding-partner[hidden] + .actions { margin-top: 16px; }
 .empty-state { text-align: center; padding: 32px 20px; border: 1px dashed var(--border-default, currentColor); border-radius: 14px; }
 .empty-state p { max-width: 340px; margin: 8px auto 18px; }
 .empty-symbol { font-size: 30px; margin-bottom: 6px; color: var(--text-secondary, currentColor); }

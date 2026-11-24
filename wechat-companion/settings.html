@@ -51,9 +51,11 @@
       <p id="binding-intro" class="muted"></p>
       <label for="binding-name">Bot 名称</label>
       <input id="binding-name" maxlength="60" required placeholder="例如：家人的个人助理">
-      <div class="section-heading partner-heading"><h3>选择回答伙伴</h3><button id="refresh-partners" type="button">刷新伙伴</button></div>
-      <div id="partners" class="partners" role="radiogroup" aria-label="选择回答伙伴"></div>
-      <p id="partner-hint" class="muted"></p>
+      <div id="binding-partner">
+        <div class="section-heading partner-heading"><h3>选择回答伙伴</h3><button id="refresh-partners" type="button">刷新伙伴</button></div>
+        <div id="partners" class="partners" role="radiogroup" aria-label="选择回答伙伴"></div>
+        <p id="partner-hint" class="muted"></p>
+      </div>
       <div class="actions"><button id="save-binding" type="submit" class="primary">开始聊天</button></div>
     </form>
   </section>

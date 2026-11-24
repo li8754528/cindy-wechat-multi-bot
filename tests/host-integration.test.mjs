@@ -22,6 +22,49 @@ test('per-Bot choice and model are saved independently and survive rename', asyn
   assert.equal((await host.ui('save_bot_route',{id:'b',execution:{project:'',route:null}})).ok,true);
   assert.equal(shared.config.bots[1].execution.route,null);
 });
+test('renaming preserves a connected project Bot and its in-flight reply', async t => {
+  const route = { agentKind: 'codex', providerId: 'local', model: 'default', effort: 'high', fastMode: false };
+  const shared = { config: { execution: { project: 'C:/project', route }, bots: [
+    { id: 'a', name: 'A', companionId: 'project-a', enabled: true, mode: 'project', execution: { project: '', route: { ...route, model: 'custom' } } },
+    { id: 'b', name: 'B', companionId: 'buddy-b', enabled: false, mode: 'companion' },
+  ] } };
+  const host = makeHost(shared); t.after(() => host.manager.close());
+  assert.equal((await host.tool('begin_login', { id: 'a' })).ok, true);
+  assert.equal((await host.tool('check_login', { id: 'a' })).result.connected, true);
+  const state = host.manager.bot('a');
+  const event = host.manager.ingest(state, state.generation, { message_id: 989, message_type: 1, from_user_id: 'peer', context_token: 'context', item_list: [{ type: 1, text_item: { text: 'hello' } }] }, false);
+  host.manager.notifyInbound(await host.manager.prepareInbound(event)); await host.drainEvents();
+  assert.equal(host.dispatches.length, 1);
+  const previous = structuredClone(shared.config), login = shared.file, calls = host.nodeRequests.length;
+  const renamed = await host.ui('rename_bot', { id: 'a', name: '  新名称  ' });
+  assert.equal(renamed.ok, true); assert.equal(renamed.result.config.bots[0].name, '新名称');
+  previous.bots[0].name = '新名称';
+  assert.deepEqual(shared.config, previous); assert.equal(shared.file, login); assert.equal(host.nodeRequests.length, calls);
+  assert.equal((await host.tool('reply_to_wechat', { text: 'answer', session_context: { session_id: 'session-a' } })).ok, true);
+  assert.equal(host.deliveries.length, 1);
+  host.manager.close();
+  const restarted = makeHost(shared); t.after(() => restarted.manager.close());
+  const restored = await restarted.tool('list_bindings');
+  assert.equal(restored.result.config.bots[0].name, '新名称'); assert.equal(restored.result.runtime.bots[0].connected, true);
+  assert.equal(restarted.qrCalls, 0);
+});
+test('rename validates input and preserves the old name on a config write failure even when Node is unavailable', async t => {
+  const shared = { config: { bots: [{ id: 'a', name: 'A', companionId: 'project-a', enabled: false, mode: 'project' }] }, nodeStartupFailure: true, failConfigWrite: true };
+  const host = makeHost(shared); t.after(() => host.manager.close());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await host.ui('list_bindings')).result.startupError.code, 'NODE_START_TIMEOUT');
+  const calls = host.nodeRequests.length;
+  assert.equal((await host.ui('rename_bot', { id: 'missing', name: 'B' })).code, 'BOT_NOT_FOUND');
+  for (const name of ['  ', 'x'.repeat(61), null]) {
+    assert.equal((await host.ui('rename_bot', { id: 'a', name })).code, 'INVALID_CONFIG');
+  }
+  assert.equal((await host.ui('rename_bot', { id: 'a', name: 'B' })).code, 'CONFIG_SAVE_FAILED');
+  assert.equal(shared.config.bots[0].name, 'A');
+  assert.equal((await host.ui('rename_bot', { id: 'a', name: 'A' })).result.config.bots[0].name, 'A');
+  shared.failConfigWrite = false;
+  assert.equal((await host.ui('rename_bot', { id: 'a', name: 'B' })).ok, true);
+  assert.equal(shared.config.bots[0].name, 'B'); assert.equal(host.nodeRequests.length, calls);
+});
 test('completing project settings with an unpaired Bot preserves another Bot in-flight reply', async t => {
   const shared={config:{bots:[{id:'a',name:'A',companionId:'buddy-a',enabled:true},{id:'b',name:'B',companionId:'',enabled:false}]},key:null,file:null};
   const host=makeHost(shared);t.after(()=>host.manager.close());
@@ -110,7 +153,11 @@ function makeHost(shared) {
     for (const handler of handlers) await handler({ type: 'event', name: 'node-notification', method: 'wechat/state-changed', params: { checkpointId: 'test-checkpoint', instanceId: manager.instanceId } });
   } });
   const fetchImpl = async (path, init) => {
-    if (path === '/kv') { if (init) shared.config = JSON.parse(init.body); return init ? new Response(null, { status: 204 }) : new Response(JSON.stringify(shared.config)); }
+    if (path === '/kv') {
+      if (!init) return new Response(JSON.stringify(shared.config));
+      if (shared.failConfigWrite) return new Response(null, { status: 500 });
+      shared.config = JSON.parse(init.body); return new Response(null, { status: 204 });
+    }
     if (path === '/secrets') return new Response(JSON.stringify([{ key: 'wechat_vault_key', saved: !!shared.key }]));
     if (path === '/secrets/wechat_vault_key' && init?.method === 'PUT') { shared.key = JSON.parse(init.body).value; return new Response(null, { status: 204 }); }
     if (path.startsWith('/media/')) {
@@ -271,13 +318,17 @@ test('packaged main reports both pending retry stages, preserves Node input and 
   }
 });
 
-function renderSettings(snapshot) {
+function mountSettings(snapshot, send) {
   class Element {
     constructor(tag, text = '') { this.tag = tag; this.textContent = text; this.children = []; this.dataset = {}; this.value = ''; }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
     querySelectorAll(tag) { return this.children.flatMap(child => [child, ...child.querySelectorAll(tag)]).filter(child => child.tag === tag); }
-    querySelector() { return null; }
+    querySelector(selector) { return selector === 'input:checked' ? this.querySelectorAll('input').find(input => input.checked) : null; }
+    removeAttribute() {}
+    setAttribute() {}
+    focus() { this.focused = true; }
+    scrollIntoView() {}
   }
   const nodes = new Map();
   const document = {
@@ -285,13 +336,52 @@ function renderSettings(snapshot) {
     createElement: tag => new Element(tag), createTextNode: text => new Element('#text', text),
     querySelectorAll: tag => [...nodes.values()].flatMap(node => [node, ...node.querySelectorAll(tag)]).filter(node => node.tag === tag),
   };
-  const script = readFileSync('wechat-companion/settings.js', 'utf8') + String.fromCharCode(10) + 'view = snapshot; render();';
-  runInNewContext(script, { snapshot, document, window: { addEventListener() {} },
-    BroadcastChannel: class { close() {} }, fetch: () => new Promise(() => {}) });
-  const card = nodes.get('bots').children[0];
+  const script = readFileSync('wechat-companion/settings.js', 'utf8') + '\nview = snapshot; render();';
+  runInNewContext(script, { snapshot, document, window: { addEventListener() {} }, crypto: webcrypto,
+    BroadcastChannel: class {
+      postMessage({ id, action, args }) {
+        if (!send) return;
+        Promise.resolve(send(action, args)).then(response => this.onmessage({ data: { type: 'ui-response', id, ...response } }));
+      }
+    }, fetch: async () => {}, setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {} });
+  return nodes;
+}
+function renderSettings(snapshot) {
+  const card = mountSettings(snapshot).get('bots').children[0];
   return { error: card.querySelectorAll('p').find(node => node.className === 'bot-error')?.textContent,
     status: card.querySelectorAll('span').find(node => node.className === 'status-pill')?.textContent };
 }
+test('settings renames, cancels, and retries a failed save without prompt or partner selection', async () => {
+  const config = { bots: [{ id: 'a', name: '旧名称', companionId: 'project-a', enabled: true, mode: 'project' }] };
+  const snapshot = { config, runtime: { bots: [] }, companions: [] };
+  const renameCalls = [];
+  const nodes = mountSettings(snapshot, (action, args) => {
+    if (action === 'list_bindings') return { ok: true, result: snapshot };
+    if (action === 'list_projects') return { ok: true, result: { targets: [] } };
+    assert.equal(action, 'rename_bot'); renameCalls.push({ ...args });
+    if (renameCalls.length === 1) return { ok: false, message: '无法保存' };
+    return { ok: true, result: { config: { bots: [{ ...config.bots[0], name: args.name }] } } };
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const openRename = () => nodes.get('bots').querySelectorAll('button').find(button => button.textContent === '修改名称').onclick();
+  const input = nodes.get('binding-name'), save = nodes.get('save-binding'), submit = () => nodes.get('binding-form').onsubmit({ preventDefault() {} });
+  await openRename();
+  assert.equal(input.value, '旧名称'); assert.equal(input.focused, true); assert.equal(nodes.get('editor').hidden, false);
+  assert.equal(nodes.get('binding-partner').hidden, true); assert.equal(nodes.get('partners').children.length, 0);
+  assert.equal(save.disabled, false);
+  input.value = '   '; input.oninput(); assert.equal(save.disabled, true);
+  await nodes.get('close-editor').onclick();
+  assert.equal(nodes.get('editor').hidden, true); assert.equal(renameCalls.length, 0);
+  await openRename(); assert.equal(input.value, '旧名称');
+  input.value = '  新名称  '; input.oninput(); assert.equal(save.disabled, false);
+  await submit();
+  assert.equal(nodes.get('editor').hidden, false); assert.equal(input.value, '  新名称  ');
+  assert.equal(nodes.get('notice').textContent, '无法保存');
+  await submit();
+  assert.deepEqual(renameCalls, [{ id: 'a', name: '新名称' }, { id: 'a', name: '新名称' }]);
+  assert.equal(nodes.get('editor').hidden, true);
+  assert.equal(nodes.get('bots').querySelectorAll('h2')[0].textContent, '新名称');
+});
 test('UI adds an unpaired Bot, saves QR login, then starts chatting without another QR after restart', async () => {
   const shared = { config: { bots: [] }, key: null, file: null };
   const first = makeHost(shared);

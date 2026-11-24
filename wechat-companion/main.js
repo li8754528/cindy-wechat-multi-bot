@@ -1278,11 +1278,11 @@
     }
     const bindingGuides = [];
     for (const bot of config.bots) if (!botProjectMode(bot, config.execution)) bindingGuides.push(await guides.refresh(bot));
-    return { plugin: { id: "wechat-companion", name: "\u5FAE\u4FE1\u4F19\u4F34", version: "0.4.4" }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map((bot) => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), recoveryError, capabilityError, storageWarning: store.lastWarning };
+    return { plugin: { id: "wechat-companion", name: "\u5FAE\u4FE1\u4F19\u4F34", version: "0.4.5" }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map((bot) => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), recoveryError, capabilityError, storageWarning: store.lastWarning };
   }
   async function command(action, args = {}, msg) {
     await loadConfig();
-    if (!["save_bot_route", "retry_connection", "pick_project", "list_projects", "pick_model", "save_execution", "clear_memory", "list_bindings"].includes(action)) await init();
+    if (!["rename_bot", "save_bot_route", "retry_connection", "pick_project", "list_projects", "pick_model", "save_execution", "clear_memory", "list_bindings"].includes(action)) await init();
     switch (action) {
       case "retry_connection":
         startupError = null;
@@ -1418,6 +1418,17 @@
         const bot = { id, name: `\u5FAE\u4FE1 Bot ${index}`, companionId: executionReady(config.execution) ? `project-${id}` : "", enabled: executionReady(config.execution) };
         return { ...await save({ bots: [...config.bots, bot] }), addedBotId: bot.id };
       }
+      case "rename_bot": {
+        const bot = config.bots.find((item) => item.id === args.id);
+        if (!bot) fail("BOT_NOT_FOUND", "\u8FD9\u4E2A Bot \u5DF2\u88AB\u5220\u9664\uFF0C\u8BF7\u5237\u65B0\u72B6\u6001\u3002");
+        const name = typeof args.name === "string" ? args.name.trim() : "";
+        if (!name || name.length > 60) fail("INVALID_CONFIG", "\u8BF7\u586B\u5199 Bot \u540D\u79F0\uFF0C\u6700\u591A 60 \u4E2A\u5B57\u7B26\u3002");
+        if (name === bot.name) return { config };
+        const next = { ...config, bots: config.bots.map((item) => item.id === bot.id ? { ...item, name } : item) };
+        await writeConfig(next);
+        config = next;
+        return { config };
+      }
       case "upsert_binding": {
         const previous = config.bots.find((bot2) => bot2.id === args.id);
         const bot = { ...previous, id: args.id, name: args.name, companionId: args.companion_id, enabled: args.enabled ?? previous?.enabled ?? false };
@@ -1462,7 +1473,7 @@
   }
   channel.onmessage = async ({ data }) => {
     if (data?.type !== "ui-request" || typeof data.id !== "string") return;
-    if (!["save_bot_route", "retry_connection", "pick_project", "clear_memory", "list_projects", "pick_model", "save_execution", "list_bindings", "save_config", "prepare_binding", "add_bot", "upsert_binding", "delete_binding", "begin_login", "check_login", "disconnect_bot", "cancel_login", "retry_save"].includes(data.action)) return;
+    if (!["rename_bot", "save_bot_route", "retry_connection", "pick_project", "clear_memory", "list_projects", "pick_model", "save_execution", "list_bindings", "save_config", "prepare_binding", "add_bot", "upsert_binding", "delete_binding", "begin_login", "check_login", "disconnect_bot", "cancel_login", "retry_save"].includes(data.action)) return;
     if (!uiCalls.has(data.id)) {
       const pending = controlled(data.action, data.args, { mobilePageId: data.mobilePageId }).then(
         (result) => ({ ok: true, result }),
