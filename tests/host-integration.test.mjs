@@ -22,6 +22,72 @@ test('per-Bot choice and model are saved independently and survive rename', asyn
   assert.equal((await host.ui('save_bot_route',{id:'b',execution:{project:'',route:null}})).ok,true);
   assert.equal(shared.config.bots[1].execution.route,null);
 });
+test('quiet settings are supported per project Bot and can be turned off on an older host', async t => {
+  const route = { agentKind: 'codex', providerId: 'local', model: 'default', effort: 'high', fastMode: false };
+  const shared = { quietSupported: true, imPermissionResult: { granted: false }, config: { execution: { project: 'C:/project', route }, bots: [
+    { id: 'a', name: 'A', companionId: 'project-a', enabled: false, mode: 'project' },
+    { id: 'b', name: 'B', companionId: 'buddy-b', enabled: false, mode: 'companion' },
+  ] } };
+  const host = makeHost(shared);
+  t.after(() => host.manager.close());
+  assert.equal((await host.ui('save_bot_route', { id: 'a', quiet: 'true' })).code, 'INVALID_CONFIG');
+  assert.equal((await host.ui('save_bot_route', { id: 'b', quiet: true })).code, 'INVALID_CONFIG');
+  assert.equal((await host.ui('save_bot_route', { id: 'a', quiet: true })).code, 'CONFIRMATION_REQUIRED');
+  assert.equal(shared.config.bots[0].quiet, undefined);
+  shared.imPermissionResult = { granted: true, grant: 'test-grant' };
+  assert.equal((await host.ui('save_bot_route', { id: 'a', quiet: true }, 'phone')).ok, true);
+  assert.equal(shared.imPermissionRequest.mobilePageId, 'phone');
+  assert.equal(shared.config.bots[0].quiet, true);
+  const reopened = await host.ui('list_bindings');
+  assert.equal(reopened.result.canRunQuietly, true);
+  assert.equal(JSON.stringify(reopened.result).includes('test-grant'), false);
+  assert.equal(shared.config.quietGrants.a.grant, 'test-grant');
+  const mount = snapshot => mountSettings(snapshot, async (action, args) => {
+    if (action === 'list_bindings') return { ok: true, result: snapshot };
+    if (action === 'list_projects') return { ok: true, result: { targets: [] } };
+    const { ok, result, code, message } = await host.ui(action, args);
+    return { ok, result, code, message };
+  });
+  const nodes = mount(reopened.result);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(nodes.get('bots').querySelectorAll('input').length, 1);
+  assert.equal(nodes.get('bots').querySelectorAll('input')[0].checked, true);
+  shared.quietSupported = false;
+  const older = await host.ui('list_bindings');
+  assert.equal(older.result.canRunQuietly, false);
+  assert.equal((await host.ui('save_bot_route', { id: 'a', quiet: true })).code, 'QUIET_UNAVAILABLE');
+  const legacyNodes = mount(older.result);
+  await new Promise(resolve => setImmediate(resolve));
+  const toggle = legacyNodes.get('bots').querySelectorAll('input')[0];
+  assert.equal(toggle.disabled, false);
+  toggle.checked = false;
+  await toggle.onchange();
+  assert.equal(shared.config.bots[0].quiet, undefined);
+  assert.equal(legacyNodes.get('bots').querySelectorAll('input')[0].disabled, true);
+});
+test('concurrent quiet failures get one combined retry when the host limits toasts', async t => {
+  const route = { agentKind: 'codex', providerId: 'local', model: 'default', effort: 'high', fastMode: false };
+  const shared = {
+    config: { execution: { project: 'C:/project', route }, bots: ['a', 'b'].map(id =>
+      ({ id, name: id.toUpperCase(), companionId: `project-${id}`, enabled: true, mode: 'project', quiet: true })) },
+    notifyResults: [{ ok: false, message: '提示过于频繁' }, { ok: true }],
+  };
+  const host = makeHost(shared);
+  t.after(() => host.manager.close());
+  await host.tool('list_bindings');
+  for (const id of ['a', 'b']) {
+    await host.event('wechat/inbound', {
+      instanceId: host.manager.instanceId, requestId: id, botConfigId: id, generation: 1, text: 'hello',
+    });
+  }
+  assert.equal(host.dispatches.length, 0);
+  assert.equal(host.toasts.length, 1);
+  assert.equal(host.timers.length, 1);
+  await host.tickReceipt();
+  assert.equal(host.toasts.length, 2);
+  assert.match(host.toasts[1].text, /2 个微信 Bot/);
+  assert.equal(host.timers.length, 0);
+});
 test('renaming preserves a connected project Bot and its in-flight reply', async t => {
   const route = { agentKind: 'codex', providerId: 'local', model: 'default', effort: 'high', fastMode: false };
   const shared = { config: { execution: { project: 'C:/project', route }, bots: [
@@ -39,7 +105,9 @@ test('renaming preserves a connected project Bot and its in-flight reply', async
   const renamed = await host.ui('rename_bot', { id: 'a', name: '  新名称  ' });
   assert.equal(renamed.ok, true); assert.equal(renamed.result.config.bots[0].name, '新名称');
   previous.bots[0].name = '新名称';
-  assert.deepEqual(shared.config, previous); assert.equal(shared.file, login); assert.equal(host.nodeRequests.length, calls);
+  assert.deepEqual(shared.config.bots, previous.bots); assert.deepEqual(shared.config.execution, previous.execution);
+  assert.equal(Object.hasOwn(shared.config, 'projectSessions'), false);
+  assert.equal(shared.file, login); assert.equal(host.nodeRequests.length, calls);
   assert.equal((await host.tool('reply_to_wechat', { text: 'answer', session_context: { session_id: 'session-a' } })).ok, true);
   assert.equal(host.deliveries.length, 1);
   host.manager.close();
@@ -138,7 +206,7 @@ function makeHost(shared) {
   if (!shared.legacyGuides && !shared.config.bindingGuides) shared.config.bindingGuides = shared.config.bots.filter(bot => bot.companionId).map(bot =>
     ({ botId: bot.id, companionId: bot.companionId, key: `wx-guide-fixture-${bot.id}`, state: 'ready', sessionId: 'session-a' }));
   const cancelledKeys = new Set(), failedKeys = new Set(), activeCalls = new Set();
-  const handlers = [], results = [], dispatches = [], guideDispatches = [], deliveries = [], notifications = [], timers = [], receiptQueries = [], channels = [], nodeRequests = []; let qrCalls = 0, sequence = 0;
+  const handlers = [], results = [], dispatches = [], guideDispatches = [], deliveries = [], notifications = [], timers = [], receiptQueries = [], channels = [], nodeRequests = [], toasts = []; let qrCalls = 0, sequence = 0;
   const manager = new BotManager({ clientFactory: opts => ({
     begin: async () => { qrCalls++; return { qrcode: `test-${sequence++}`, qrcode_img_content: 'https://ilinkai.weixin.qq.com/scan' }; },
     pollQr: async () => ({ status: 'confirmed', bot_token: 'private-token-test', ilink_bot_id: 'wx-test', ilink_user_id: 'owner-test', baseurl: 'https://ilinkai.weixin.qq.com' }),
@@ -169,8 +237,34 @@ function makeHost(shared) {
   const cindy = {
     pickModel: async options => { shared.pickerOptions = options; return { ok:false,errorCode:'CANCELLED' }; },
     workspace: async options => { shared.workspaceOptions = options; return shared.workspaceResult ?? {ok:true,sessionId:'workspace-task'}; },
-    onHostMessage: handler => handlers.push(handler), send: async msg => { results.push(msg); return {}; },
-    tasks: { capabilities: async () => ({ createPermissionMode: true, messageContext: shared.messageContext ?? true, messageAttachments: { kinds: ['image'] } }) },
+    onHostMessage: handler => handlers.push(handler), send: async msg => {
+      if (msg.type === 'notify') { toasts.push(msg); return shared.notifyResults?.shift() ?? { ok: true }; }
+      results.push(msg); return {};
+    },
+    tasks: { capabilities: async () => ({ createPermissionMode: true, messageContext: shared.messageContext ?? true, messageAttachments: { kinds: ['image'] },
+      hiddenTasks: shared.quietSupported === true, imProjects: shared.quietSupported === true, imProjectOverrides: shared.quietSupported === true,
+      ...(shared.taskOperations ? { operations: shared.taskOperations } : {}) }),
+      imProjects: async () => ({ projects: [{ id: 'C:/project', directory: 'C:/project' }] }),
+      confirmImPermission: async request => { shared.imPermissionRequest = request; return shared.imPermissionResult ?? { granted: true }; },
+      ...(shared.hostTasks ? {
+        get: async ({ taskId }) => {
+          const item = shared.hostTasks.get(taskId);
+          if (!item) throw Object.assign(new Error('not found'), { code: 'TASK_NOT_FOUND' });
+          return { ...item };
+        },
+        archive: async ({ taskId }) => {
+          shared.taskOps ??= []; shared.taskOps.push(['archive', taskId]);
+          const item = shared.hostTasks.get(taskId);
+          if (!item) throw Object.assign(new Error('not found'), { code: 'TASK_NOT_FOUND' });
+          item.status = 'archived'; return { ...item };
+        },
+        setHidden: async ({ taskId, hidden }) => {
+          shared.taskOps ??= []; shared.taskOps.push(['setHidden', taskId, hidden]);
+          const item = shared.hostTasks.get(taskId);
+          if (!item) throw Object.assign(new Error('not found'), { code: 'TASK_NOT_FOUND' });
+          item.hidden = hidden; return { ...item };
+        },
+      } : {}) },
     companions: { reply: () => { throw new Error('Must not read companion replies'); }, history: () => { throw new Error('Must not read companion history'); } },
     targets: { capabilities: async () => ({ delegation: { execution: true, receiptQuery: shared.receiptQuery ?? true, settled: shared.receiptQuery ?? true } }),
       resolve: async ({ target }) => target, list: async ({targetKind}) => ({ targets: targetKind === 'task' ? [{id:'workspace-task',detail:'C:/picked-project'}] : [{ id: 'buddy-a', label: 'A' }] }),
@@ -188,6 +282,10 @@ function makeHost(shared) {
         target: { kind: 'bot', id: 'buddy-a' }, status: 'accepted', settled: shared.settled === true,
         result: Object.hasOwn(shared, 'terminalResult') ? shared.terminalResult : { outcome: 'completed', outputMessageId: 'desktop-output' } }; } },
     fs: async req => {
+      if (req.path === 'project-sessions-v1.json') {
+        if (req.op === 'read') return shared.projectSessionsFile ? { ok: true, content: shared.projectSessionsFile } : { ok: false, errorCode: 'NOT_FOUND' };
+        if (req.op === 'write') { shared.projectSessionsFile = req.content; return { ok: true }; }
+      }
       if (req.path.startsWith('bot-memory-')) {
         shared.memoryFiles ??= {};
         if (req.op === 'read') return shared.memoryFiles[req.path] ? {ok:true,content:shared.memoryFiles[req.path]} : {ok:false,errorCode:'NOT_FOUND'};
@@ -244,7 +342,7 @@ function makeHost(shared) {
       if (this?.cindy !== cindy) throw new TypeError('Illegal invocation');
       const index = timers.indexOf(timer); if (index !== -1) timers.splice(index, 1);
     } });
-  return { manager, dispatches, guideDispatches, deliveries, receiptQueries, timers, nodeRequests,
+  return { manager, dispatches, guideDispatches, deliveries, receiptQueries, timers, nodeRequests, toasts,
     tickReceipt: async () => { const timer = timers.shift(); assert.ok(timer); await timer.callback(); },
     hostMessage: async msg => { for (const handler of handlers) await handler(msg); },
     drainEvents: async () => { await Promise.all(notifications.splice(0)); }, event: async (method, params) => { for (const handler of handlers) await handler({ type: 'event', name: 'node-notification', method, params }); },
@@ -661,4 +759,54 @@ test('packaged main merges failed same-contact messages and replies once using n
   assert.equal(reply.ok, true); assert.equal(host.deliveries.length, 1);
   assert.equal(host.deliveries[0].contextToken, 'latest-context'); assert.equal(host.deliveries[0].peerId, 'wechat-peer');
   const snapshot = await host.tool('list_bindings'); assert.equal(snapshot.result.dispatchRetries.length, 0);
+});
+
+test('packaged main migrates legacy KV projectSessions to fs, keeps /kv bounded, and auto-archives expired hidden tasks into project archive', async t => {
+  const route = { agentKind: 'codex', providerId: 'local', model: 'test', effort: 'high', fastMode: false };
+  const oldAt = Date.now() - 4 * 24 * 60 * 60 * 1000;
+  const hostTasks = new Map([
+    ['old-hidden', { taskId: 'old-hidden', status: 'active', hidden: true }],
+    ['fresh-hidden', { taskId: 'fresh-hidden', status: 'active', hidden: true }],
+    ['session-a', { taskId: 'session-a', status: 'active', hidden: false }],
+  ]);
+  const shared = {
+    quietSupported: true,
+    taskOperations: ['get', 'archive', 'setHidden'],
+    hostTasks,
+    projectSessionsFile: JSON.stringify({
+      schemaVersion: 1,
+      sessions: {
+        'old-hidden': { lastActiveAt: oldAt, archived: false },
+        'fresh-hidden': { lastActiveAt: Date.now() - 12 * 60 * 60 * 1000, archived: false },
+      },
+    }),
+    config: {
+      execution: { project: 'C:/project', route, archiveDays: 3 },
+      bots: [{ id: 'a', name: 'A', companionId: 'project-a', enabled: true, mode: 'project' }],
+      projectSessions: ['legacy-kv-session'],
+    },
+    key: null,
+    file: null,
+  };
+  const host = makeHost(shared); t.after(() => host.manager.close());
+  await host.tool('list_bindings');
+  await new Promise(resolve => setImmediate(resolve));
+  // Legacy KV projectSessions migrated out of /kv into cindy.fs.
+  assert.equal(Object.hasOwn(shared.config, 'projectSessions'), false);
+  const ledger = JSON.parse(shared.projectSessionsFile);
+  assert.ok(ledger.sessions['legacy-kv-session']);
+  assert.equal(ledger.sessions['old-hidden'].archived, true);
+  assert.equal(ledger.sessions['fresh-hidden'].archived, false);
+  assert.deepEqual(shared.taskOps, [['archive', 'old-hidden'], ['setHidden', 'old-hidden', false]]);
+  assert.deepEqual(hostTasks.get('old-hidden'), { taskId: 'old-hidden', status: 'archived', hidden: false });
+  assert.deepEqual(hostTasks.get('fresh-hidden'), { taskId: 'fresh-hidden', status: 'active', hidden: true });
+  // Project sessions remain blocked from proactive send_to_wechat even after leaving /kv.
+  assert.equal((await host.tool('send_to_wechat', { id: 'a', text: 'blocked', session_context: { session_id: 'old-hidden' } })).errorCode, 'WRONG_COMPANION');
+  assert.equal((await host.tool('send_to_wechat', { id: 'a', text: 'blocked', session_context: { session_id: 'legacy-kv-session' } })).errorCode, 'WRONG_COMPANION');
+
+  // Updating archiveDays via UI validates bounds and saves cleanly.
+  assert.equal((await host.ui('save_execution', { archiveDays: 8 })).code, 'INVALID_CONFIG');
+  assert.equal((await host.ui('save_execution', { archiveDays: 1 })).ok, true);
+  assert.equal(shared.config.execution.archiveDays, 1);
+  assert.equal(Object.hasOwn(shared.config, 'projectSessions'), false);
 });

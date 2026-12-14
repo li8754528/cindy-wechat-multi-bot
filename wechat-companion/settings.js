@@ -9,6 +9,11 @@ const labels = { starting: '正在启动连接', disconnected: '未登录', wait
   login_requires_action: '需要微信侧处理', storage_error: '登录保存失败', saving_login: '正在保存登录', disconnecting: '正在退出登录' };
 const messageErrors = { VOICE_UNSUPPORTED: '暂不支持语音，请使用微信语音转文字后发送',
   MEMORY_READ_FAILED: '此 Bot 的记忆读取失败，请在“管理 Bot”中检查或清空记忆，再从微信重发消息',
+  SESSION_STORE_FAILED: '项目会话记录读取或保存失败，请检查插件文件权限后重试',
+  QUIET_UNAVAILABLE: '当前 Cindy 不支持静默运行。请更新宿主，或关闭此 Bot 的静默运行后在微信重发。',
+  QUIET_PROJECT_UNAVAILABLE: '这个目录没有出现在 Cindy 的 IM 项目列表中，请检查项目设置后在微信重发。',
+  CONFIRMATION_REQUIRED: '项目权限需要重新确认。请在此 Bot 上关闭并重新开启静默运行。',
+  TARGET_NOT_HIDDEN: '静默任务已显示到任务列表。请在微信重新发送消息，开启新的后台任务。',
   VOICE_TRANSCRIPT_MISSING: '暂不支持语音，请使用微信语音转文字后发送',
   TOO_MANY_IMAGES: '单条最多 4 张图片，请分开发送', MEDIA_INBOX_FULL: '等待处理的图片过多，请稍后重发',
   INVALID_IMAGE: '图片无效或解密失败，请重发 PNG/JPEG/WebP 图片', IMAGE_TOO_LARGE: '图片超过 5 MiB，请压缩后重发',
@@ -75,6 +80,8 @@ function updateControls() {
   for (const button of document.querySelectorAll('button')) button.disabled = busy;
   $('add-bot').disabled = $('empty-add').disabled = busy || !loaded || !!editor || view.config.bots.length >= 32;
   for (const button of $('bots').querySelectorAll('button')) button.disabled = busy || !!editor;
+  for (const input of $('bots').querySelectorAll('input'))
+    if (input.type === 'checkbox') input.disabled = busy || !!editor || (!view.canRunQuietly && !input.checked);
   $('save-binding').disabled = busy || !editor || !$('binding-name').value.trim() ||
     (editor.mode !== 'rename' && !availablePartner(selectedPartner()));
 }
@@ -89,6 +96,7 @@ async function refresh() {
 }
 function render() {
   $('session-hours').value = view.config.execution?.sessionHours ?? 2;
+  $('archive-days').value = view.config.execution?.archiveDays ?? 3;
   $('permission-mode').value = view.config.execution?.permissionMode ?? 'bypassPermissions';
   $('execution-summary').textContent = view.config.execution ? `项目：${view.config.execution.project || '待选择'} · ${view.config.execution.route?.model || '待选择模型'} · ${view.config.execution.route?.effort || '默认推理'}` : '尚未设置，已有 Bot 继续使用原伙伴。';
   const chatting = view.config.bots.filter(bot => bot.enabled && botState(bot.id)?.status === 'connected').length;
@@ -120,6 +128,8 @@ function render() {
     const retry = view.dispatchRetries?.find(item => item.botConfigId === bot.id);
     if (retry) box.append(element('p', retry.withdrawing ? '新消息已合并，正在核实旧投递已撤回，确认后自动转交伙伴' : `最近微信请求：转交伙伴失败，将于 ${new Date(retry.retryAt).toLocaleTimeString()} 自动重试（第 ${retry.attempt}/2 次）`, 'bot-error'));
     else if (state?.lastErrorCode) box.append(element('p', messageErrors[state.lastErrorCode] ?? `最近连接异常：${state.lastErrorCode}，请刷新状态或重新扫码`, 'bot-error'));
+    if (view.quietWaiting?.includes(bot.id))
+      box.append(element('p', '微信消息等待确认。请在插件详情的「后台任务」中打开任务。', 'bot-error'));
     const guideState = view.bindingGuides?.find(item => item.id === bot.id)?.state ?? 'required';
     if (!projectMode(bot) && bot.companionId && guideMessages[guideState]) box.append(element('p', guideMessages[guideState], 'muted'));
     const actions = element('div', '', 'actions');
@@ -145,6 +155,25 @@ function render() {
     if (projectMode(bot)) {
       const route = bot.execution?.route || view.config.execution?.route;
       box.append(element('p', `${bot.execution?.route ? '独立模型' : '继承默认模型'}：${route?.model || '待选择'} · ${route?.effort || '默认推理'}`, 'muted'));
+      const quietLabel = element('label', '', 'quiet-setting');
+      const quietToggle = element('input');
+      quietToggle.type = 'checkbox';
+      quietToggle.checked = bot.quiet === true;
+      const quietHint = element('p', view.canRunQuietly
+        ? '微信照常收回复，Cindy 不弹完成通知。可在插件详情的「后台任务」里查看。'
+        : '当前 Cindy 版本暂不支持静默运行。', 'muted');
+      quietHint.id = `quiet-hint-${bot.id}`;
+      quietToggle.setAttribute('aria-describedby', quietHint.id);
+      quietToggle.onchange = () => run(async () => {
+        try {
+          const result = await request('save_bot_route', { id: bot.id, quiet: quietToggle.checked });
+          view.config = result.config;
+          render();
+          notice(quietToggle.checked ? '已开启静默运行。' : '已关闭静默运行。');
+        } catch (error) { render(); throw error; }
+      });
+      quietLabel.append(quietToggle, document.createTextNode('静默运行'));
+      box.append(quietLabel, quietHint);
       add(actions, '选择此 Bot 的模型与推理档位', async () => {
         const picked = await request('pick_model', { id: bot.id });
         if (!picked.ok) { if (picked.errorCode !== 'CANCELLED') throw new Error(picked.message || '选择模型失败。'); return; }
@@ -367,4 +396,17 @@ window.addEventListener('pagehide', () => {
 });
 void run(async () => { await refresh(); await loadProjects(); if (view.capabilityError) notice(view.capabilityError.message, true); });
 
-for (const [id, key] of [['session-hours','sessionHours'],['permission-mode','permissionMode']]) $(id).onchange = () => run(async () => { const value = key === 'sessionHours' ? Number($(id).value) : $(id).value; const result = await request('save_execution', { [key]: value }); view.config = result.config; render(); notice('会话设置已保存。'); });
+for (const [id, key, numeric] of [['session-hours', 'sessionHours', true], ['archive-days', 'archiveDays', true], ['permission-mode', 'permissionMode', false]]) {
+  $(id).onchange = () => run(async () => {
+    const value = numeric ? Number($(id).value) : $(id).value;
+    try {
+      const result = await request('save_execution', { [key]: value });
+      view.config = result.config;
+      render();
+      notice('会话设置已保存。');
+    } catch (error) {
+      render();
+      throw error;
+    }
+  });
+}

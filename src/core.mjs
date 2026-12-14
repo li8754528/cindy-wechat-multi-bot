@@ -1,4 +1,4 @@
-import { projectSettings, executionReady, botExecution, botProjectMode } from './project-settings.mjs';
+import { projectSettings, executionReady, botExecution, botProjectMode, supportsQuiet, quietProject } from './project-settings.mjs';
 export function fail(code, message) {
   throw Object.assign(new Error(message), { code });
 }
@@ -17,10 +17,12 @@ export function validateConfig(value) {
     if (ids.has(bot.id) || bot.companionId && companions.has(bot.companionId)) fail('DUPLICATE_BINDING', '每个 Bot 和每个伙伴只能出现在一组绑定中。');
     ids.add(bot.id); if (bot.companionId) companions.add(bot.companionId);
     if (bot.mode !== undefined && !['project', 'companion'].includes(bot.mode)) fail('INVALID_CONFIG', '请选择项目或伙伴模式。');
+    if (bot.quiet !== undefined && typeof bot.quiet !== 'boolean') fail('INVALID_CONFIG', '静默运行设置无效。');
     const ownExecution = projectSettings(bot.execution);
     // Whitelist persisted fields: tokens and arbitrary extra fields never reach /kv.
     return { id: bot.id, name: bot.name.trim(), companionId: bot.companionId,
       ...(bot.mode ? { mode: bot.mode } : {}), ...(ownExecution ? { execution: ownExecution } : {}),
+      ...(bot.quiet === true ? { quiet: true } : {}),
       enabled: bot.enabled && (!!botExecution(bot, execution) || bot.companionId !== `project-${bot.id}`) };
   }) };
 }
@@ -29,18 +31,24 @@ export function validateConfig(value) {
 // sends have an explicit tool and only use peers already known to the Node worker.
 // Neither path reads companion history.
 const DISPATCH_RETRY_DELAYS = [3 * 60000, 10 * 60000];
-const NON_RETRYABLE_DISPATCH = new Set(['MEMORY_READ_FAILED', 'PERMISSION_DENIED', 'UNSUPPORTED_CAPABILITY', 'INVALID_PARAMS',
-  'INVALID_INPUT', 'BINDING_CHANGED', 'STALE_CONNECTION', 'REQUEST_EXPIRED', 'REQUEST_KEY_CONFLICT', 'SUPERSEDED']);
+const NON_RETRYABLE_DISPATCH = new Set(['MEMORY_READ_FAILED', 'SESSION_STORE_FAILED', 'PERMISSION_DENIED', 'UNSUPPORTED_CAPABILITY', 'QUIET_UNAVAILABLE', 'INVALID_PARAMS',
+  'INVALID_INPUT', 'BINDING_CHANGED', 'STALE_CONNECTION', 'REQUEST_EXPIRED', 'REQUEST_KEY_CONFLICT', 'SUPERSEDED', 'TARGET_NOT_HIDDEN',
+  'QUIET_PROJECT_UNAVAILABLE', 'CONFIRMATION_REQUIRED', 'REVISION_CONFLICT', 'PROJECT_MISMATCH']);
+const taskTerminal = { completed: 'COMPLETED_WITHOUT_REPLY', failed: 'FAILED_WITHOUT_REPLY',
+  cancelled: 'CANCELLED_WITHOUT_REPLY', interrupted: 'INTERRUPTED_WITHOUT_REPLY' };
 const matchesTarget = (receipt, entry) => entry.dispatchTarget ? receipt.target?.kind === entry.dispatchTarget.kind && receipt.target.id === entry.dispatchTarget.id : entry.execution
   ? receipt.target?.kind === 'project' && receipt.target.id === entry.execution.project
   : receipt.target?.kind === 'bot' && receipt.target.id === entry.companionId;
 export class ReplyRouter {
   constructor({ targets, tasks, nodeReply, rejectInbound, readImages = async () => [], beforeDispatch = async () => {}, onProjectSession = async () => {},
+    notifyQuietIssue = async () => false, quietGrant = () => undefined,
     setTimer = (...args) => globalThis.setTimeout(...args),
     clearTimer = (...args) => globalThis.clearTimeout(...args), now = Date.now }) {
     this.targets = targets; this.nodeReply = nodeReply; this.rejectInbound = rejectInbound;
     this.tasks = tasks; this.readImages = readImages; this.beforeDispatch = beforeDispatch;
     this.onProjectSession = onProjectSession;
+    this.notifyQuietIssue = notifyQuietIssue;
+    this.quietGrant = quietGrant;
     this.setTimer = setTimer; this.clearTimer = clearTimer; this.now = now;
     this.routes = new Map(); this.requests = new Map(); this.lanes = new Map(); this.current = new Map(); this.generations = new Map();
     this.inboundTails = new Map(); this.inboundEpochs = new Map(); this.resetEpoch = 0;
@@ -103,6 +111,8 @@ export class ReplyRouter {
     const old = blocker?.state === 'withdrawing'
       ? [...this.requests.values()].find(entry => entry.botConfigId === message.botConfigId && entry.state === 'queued') : blocker;
     if (!old || !['retry_wait', 'queued'].includes(old.state) || !message.peerId || old.peerId !== message.peerId || old.generation !== message.generation) return message;
+    // tasks.send replays by task ID and request key, but has no safe withdrawal by key.
+    if (old.execution?.quiet && old.sendAttempted) return message;
     // Only fold a contiguous same-user suffix. Never move content across another user's input.
     const entries = [...this.requests.values()].filter(entry => entry.botConfigId === message.botConfigId &&
       (entry === old || entry.state === 'queued'));
@@ -188,6 +198,10 @@ export class ReplyRouter {
     const execution = botExecution(bot, this.defaults);
     if (botProjectMode(bot, this.defaults) && !execution) { await this.rejectInbound(message.requestId, 'INVALID_PARAMS'); return; }
     const entry = { ...message, execution, companionId: bot.companionId, createdAt: this.now(), state: 'queued' };
+    if (execution?.quiet) {
+      entry.permissionGrant = this.quietGrant(bot.id, execution);
+      entry.quietTitle = '微信 · ' + bot.name;
+    }
     this.requests.set(message.requestId, entry);
     const previous = this.lanes.get(entry.botConfigId);
     entry.done = new Promise(resolve => { entry.finish = () => {
@@ -216,6 +230,42 @@ export class ReplyRouter {
       ...(entry.state === 'withdrawing' ? { withdrawing: true } : {}),
     }));
   }
+  waitingQuietBots() {
+    return [...this.current.values()].map(id => this.requests.get(id))
+      .filter(entry => entry?.execution?.quiet && entry.interactions?.size)
+      .map(entry => entry.botConfigId);
+  }
+  activeProjectSessionIds() {
+    const ids = new Set();
+    for (const entry of this.requests.values()) {
+      if (entry?.execution && entry.sessionId && ['queued', 'dispatching', 'accepted', 'retry_wait', 'withdrawing'].includes(entry.state))
+        ids.add(entry.sessionId);
+    }
+    return ids;
+  }
+  forgetProjectSession(sessionId) {
+    for (const [key, value] of this.projectConversations) if (value?.id === sessionId) this.projectConversations.delete(key);
+  }
+  quietInteraction(sessionId, requestId, started) {
+    if (typeof sessionId !== 'string' || typeof requestId !== 'string') return;
+    const entry = [...this.current.values()].map(id => this.requests.get(id)).find(current =>
+      current?.execution?.quiet && current.sendAttempted && current.sessionId === sessionId &&
+      ['dispatching', 'accepted'].includes(current.state));
+    if (!entry) return;
+    if (!started) {
+      entry.interactions?.delete(requestId);
+      if (!entry.interactions?.size) entry.waitingNotified = false;
+      return;
+    }
+    entry.interactions ??= new Set();
+    if (entry.interactions.has(requestId)) return;
+    entry.interactions.add(requestId);
+  }
+  async reportQuietIssue(entry, issue) {
+    if (!entry.execution?.quiet) return false;
+    try { return await this.notifyQuietIssue(entry.botConfigId, issue); }
+    catch { return false; } // Notification failure must not affect dispatch or WeChat delivery.
+  }
   async dispatchFailed(entry, error) {
     if (['cancelled', 'superseded', 'withdrawing'].includes(entry.state) || this.requests.get(entry.requestId) !== entry) return;
     const route = this.routes.get(entry.botConfigId);
@@ -240,6 +290,7 @@ export class ReplyRouter {
       : error.code ?? 'DISPATCH_FAILED';
     try { await this.rejectInbound(entry.requestId, code); } catch { /* Locally closed even if Node is unavailable. */ }
     finally { entry.finish(); }
+    if (code !== 'BINDING_CHANGED') void this.reportQuietIssue(entry, 'dispatch');
   }
   async dispatch(entry) {
     await this.beforeDispatch(entry);
@@ -274,6 +325,7 @@ export class ReplyRouter {
   async dispatchProject(entry) {
     if (!entry.execution.project || !entry.execution.route) fail('INVALID_PARAMS', '请在插件设置中选择项目、模型与推理档位。');
     const caps = await this.tasks?.capabilities?.({});
+    if (entry.execution.quiet) return this.dispatchQuietProject(entry, caps);
     if (!caps?.messageContext) fail('UNSUPPORTED_CAPABILITY', '当前 Cindy 不支持项目消息上下文，请更新后重试。');
     const key = JSON.stringify([entry.botConfigId, entry.peerId, entry.execution]);
     const previous = this.projectConversations.get(key);
@@ -287,7 +339,9 @@ export class ReplyRouter {
     if (entry.state !== 'dispatching') fail('BINDING_CHANGED', '请求已失效。');
     entry.sendAttempted = true;
     const receipt = await this.targets.send({ target, requestKey: `wx-${entry.requestId}`, text: entry.text,
-      ...(target.kind === 'project' ? { route: entry.execution.route, ...(entry.execution.permissionMode ? { permissionMode: entry.execution.permissionMode } : {}) } : {}), title: '微信 · ' + entry.botConfigId,
+      ...(target.kind === 'project' ? { route: entry.execution.route,
+        ...(entry.execution.permissionMode ? { permissionMode: entry.execution.permissionMode } : {}) } : {}),
+      title: '微信 · ' + entry.botConfigId,
       delivery: 'queue', ...(entry.attachments?.length ? { attachments: entry.attachments } : {}) });
     if (receipt?.accepted !== true || !receipt.taskId) fail('DELIVERY_UNCERTAIN', '项目任务未返回明确受理回执，请在 Cindy 检查。');
     this.projectConversations.set(key, { id: receipt.taskId, at: this.now() });
@@ -301,6 +355,64 @@ export class ReplyRouter {
       entry.monitorReceipt = true; entry.receiptPoll = 0; this.scheduleReceipt(entry);
     }
     return receipt;
+  }
+  async dispatchQuietProject(entry, caps) {
+    if (!supportsQuiet(caps)) fail('QUIET_UNAVAILABLE', '当前 Cindy 不支持创建 IM 后台任务，请关闭静默运行。');
+    if (entry.attachments?.length && !caps.messageAttachments?.kinds?.includes('image'))
+      fail('UNSUPPORTED_CAPABILITY', '当前 Cindy 不支持后台任务接收图片。');
+    const execution = entry.execution, requestKey = `wx-${entry.requestId}`;
+    const key = JSON.stringify([entry.botConfigId, entry.peerId, execution, entry.permissionGrant]);
+    const assertCurrent = () => {
+      if (entry.state !== 'dispatching') fail('BINDING_CHANGED', '请求已失效。');
+    };
+    if (!entry.quietTask) {
+      const previous = this.projectConversations.get(key);
+      if (previous && this.now() - previous.at < execution.sessionHours * 3600000) {
+        try {
+          const task = await this.tasks.get({ taskId: previous.id });
+          if (task?.status === 'active' && task.hidden === true && task.revision === previous.revision) entry.quietTask = task;
+        } catch (error) {
+          if (error.code !== 'TASK_NOT_FOUND') throw error;
+        }
+      }
+      if (!entry.quietTask) {
+        entry.imProject ??= await quietProject(this.tasks, execution.project);
+        assertCurrent();
+        entry.quietTask = await this.tasks.create({
+          requestKey: `${requestKey}-task`, title: entry.quietTitle,
+          hidden: true, imProject: entry.imProject,
+          imOverride: { route: execution.route, permissionMode: execution.permissionMode,
+            ...(entry.permissionGrant ? { permissionGrant: entry.permissionGrant } : {}) },
+        });
+      }
+    }
+    const task = entry.quietTask;
+    assertCurrent();
+    if (task?.hidden !== true || !task.taskId || !Number.isInteger(task.revision))
+      fail('TARGET_NOT_HIDDEN', '未取得后台任务，微信消息尚未投递。');
+    if (!entry.sendAttempted) {
+      await this.onProjectSession(task.taskId);
+      const current = await this.tasks.get({ taskId: task.taskId });
+      assertCurrent();
+      if (current.hidden !== true) fail('TARGET_NOT_HIDDEN', '任务已显示到任务列表，请在微信重新发送。');
+      if (current.status !== 'active' || current.revision !== task.revision)
+        fail('REVISION_CONFLICT', '任务设置已改变，请在微信重新发送。');
+    }
+    entry.sessionId = task.taskId;
+    entry.sendAttempted = true;
+    const run = await this.tasks.send({ taskId: task.taskId, expectedRevision: task.revision, requestKey, text: entry.text,
+      ...(entry.attachments?.length ? { attachments: entry.attachments } : {}) });
+    assertCurrent();
+    if (run?.taskId !== task.taskId || !run.runId) fail('DELIVERY_UNCERTAIN', '后台任务未返回受理回执。');
+    entry.state = 'accepted';
+    entry.runId = run.runId;
+    entry.requestKey = requestKey;
+    this.bindSession(entry.botConfigId, entry.companionId, task.taskId);
+    this.projectConversations.set(key, { id: task.taskId, revision: task.revision, at: this.now() });
+    entry.attachments = undefined; entry.parts = undefined;
+    entry.monitorReceipt = true; entry.receiptPoll = 0;
+    this.scheduleReceipt(entry);
+    return run;
   }
   receiptActive(entry) {
     return entry.monitorReceipt && entry.state === 'accepted' && this.requests.get(entry.requestId) === entry &&
@@ -318,6 +430,7 @@ export class ReplyRouter {
     if (!this.receiptActive(entry) || entry.replyKey !== undefined) return;
     entry.state = state; entry.finish();
     try { await this.rejectInbound(entry.requestId, code); } catch { /* Closed locally; never claim delivery. */ }
+    void this.reportQuietIssue(entry, 'unreplied');
   }
   async pollReceipt(entry) {
     if (!this.receiptActive(entry)) return;
@@ -325,11 +438,21 @@ export class ReplyRouter {
       await this.closeUnreplied(entry, 'expired', 'REQUEST_EXPIRED'); return;
     }
     try {
+      if (entry.runId) {
+        const run = await this.tasks.getRun({ runId: entry.runId });
+        const code = Object.hasOwn(taskTerminal, run?.status) && taskTerminal[run.status];
+        if (run?.runId === entry.runId && run.taskId === entry.sessionId && code)
+          await this.closeUnreplied(entry, 'settled', code);
+        else if (this.receiptActive(entry) && entry.interactions?.size && !entry.waitingNotified)
+          entry.waitingNotified = await this.reportQuietIssue(entry, 'waiting');
+        this.scheduleReceipt(entry); return;
+      }
       const receipt = await this.targets.get({ requestKey: entry.requestKey });
       if (!this.receiptActive(entry)) return;
       if (receipt?.found === true && receipt.requestKey === entry.requestKey && receipt.taskId === entry.sessionId &&
           matchesTarget(receipt, entry) &&
-          (!entry.executionId || receipt.executionId === entry.executionId) && receipt.settled === true) {
+          (!entry.executionId || receipt.executionId === entry.executionId)) {
+        if (receipt.settled !== true) { this.scheduleReceipt(entry); return; }
         let code = 'ENDED_WITHOUT_REPLY';
         switch (receipt.result?.outcome) {
           case 'completed': code = 'COMPLETED_WITHOUT_REPLY'; break;
@@ -403,7 +526,10 @@ export class ReplyRouter {
     try { const result = await entry.replyPromise; entry.state = 'sent'; entry.finish(); return result; }
     catch (error) {
       if (!submitted && entry.state === 'accepted') { entry.replyKey = undefined; entry.replyPromise = undefined; }
-      else { entry.state = error.code === 'IMAGE_UPLOAD_FAILED' ? 'rejected' : 'uncertain'; entry.finish(); }
+      else {
+        entry.state = error.code === 'IMAGE_UPLOAD_FAILED' ? 'rejected' : 'uncertain'; entry.finish();
+        void this.reportQuietIssue(entry, error.code === 'IMAGE_UPLOAD_FAILED' ? 'unreplied' : 'reply');
+      }
       throw error;
     }
   }

@@ -1,11 +1,27 @@
 import { fail } from './core.mjs';
+import { DEFAULT_ARCHIVE_DAYS, MIN_ARCHIVE_DAYS, MAX_ARCHIVE_DAYS } from './project-sessions.mjs';
 export const executionReady = value => !!value?.project?.trim() && !!value?.route;
+export const supportsQuiet = caps => caps?.hiddenTasks === true && caps.imProjects === true && caps.imProjectOverrides === true;
+const comparablePath = path => /^[a-z]:[\\/]|^\\\\/i.test(path)
+  ? path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase() : path.replace(/\/+$/, '');
+export async function quietProject(tasks, project) {
+  const { projects } = await tasks.imProjects({});
+  const selected = projects.find(item => item.directory && comparablePath(item.directory) === comparablePath(project));
+  if (!selected) fail('QUIET_PROJECT_UNAVAILABLE', '此目录尚未出现在 Cindy 的 IM 项目列表中，请先登记该项目。');
+  return selected.id;
+}
 export function botExecution(bot, defaults) {
   if (bot.mode === 'companion') return undefined;
-  const value = { project: bot.execution?.project || defaults?.project || '', route: bot.execution?.route || defaults?.route || null, sessionHours: defaults?.sessionHours ?? 2, permissionMode: defaults?.permissionMode ?? 'bypassPermissions' };
+  const value = { project: bot.execution?.project || defaults?.project || '', route: bot.execution?.route || defaults?.route || null,
+    sessionHours: defaults?.sessionHours ?? 2, permissionMode: defaults?.permissionMode ?? 'bypassPermissions',
+    ...(bot.quiet === true ? { quiet: true } : {}) };
   return executionReady(value) ? value : undefined;
 }
 export const botProjectMode = (bot, defaults) => bot.mode === 'project' || (!bot.mode && executionReady(defaults));
+export const archiveDaysOf = execution => {
+  const value = execution?.archiveDays;
+  return Number.isInteger(value) && value >= MIN_ARCHIVE_DAYS && value <= MAX_ARCHIVE_DAYS ? value : DEFAULT_ARCHIVE_DAYS;
+};
 
 export function projectSettings(value) {
   if (value === undefined || value === null) return null;
@@ -14,7 +30,14 @@ export function projectSettings(value) {
     fail('INVALID_CONFIG', '请选择有效的默认项目。');
   const sessionHours = value.sessionHours ?? 2;
   if (!Number.isInteger(sessionHours) || sessionHours < 1 || sessionHours > 24) fail('INVALID_CONFIG', '会话时限须为 1–24 小时。');
-  const options = { ...(value.sessionHours !== undefined ? { sessionHours } : {}), ...(value.permissionMode ? { permissionMode: value.permissionMode } : {}) };
+  const archiveDays = value.archiveDays === undefined ? DEFAULT_ARCHIVE_DAYS : value.archiveDays;
+  if (!Number.isInteger(archiveDays) || archiveDays < MIN_ARCHIVE_DAYS || archiveDays > MAX_ARCHIVE_DAYS)
+    fail('INVALID_CONFIG', `自动归档天数须为 ${MIN_ARCHIVE_DAYS}–${MAX_ARCHIVE_DAYS} 天。`);
+  const options = {
+    ...(value.sessionHours !== undefined ? { sessionHours } : {}),
+    ...(value.archiveDays !== undefined ? { archiveDays } : {}),
+    ...(value.permissionMode ? { permissionMode: value.permissionMode } : {}),
+  };
   if (value.permissionMode && !['ask','auto','bypassPermissions'].includes(value.permissionMode)) fail('INVALID_CONFIG', '无效权限。');
   const r = value.route;
   if (r === undefined || r === null) return { project: value.project.trim(), route: null, ...options };

@@ -4,19 +4,28 @@ import { readGrantedImages } from './handoff.mjs';
 import { InboundImages, replyWithImages } from './transfer.mjs';
 import { BindingGuides } from './binding-guides.mjs';
 import { BotMemory, loadBotMemory, persistBotMemory } from './bot-memory.mjs';
-import { executionReady, botExecution, botProjectMode } from './project-settings.mjs';
+import { executionReady, botExecution, botProjectMode, supportsQuiet, quietProject, archiveDaysOf } from './project-settings.mjs';
+import { ProjectSessionStore, isProjectSession, archiveExpiredProjectSessions } from './project-sessions.mjs';
+const ARCHIVE_SWEEP_INTERVAL_MS = 30 * 60 * 1000;
+const ARCHIVE_POLL_INTERVAL_MS = 60 * 60 * 1000;
 const inboundImages = new InboundImages();
 const channel = new BroadcastChannel('wechat-companion-control-v1');
 let config = { schemaVersion: 1, bots: [] };
 let controlTail = Promise.resolve();
+let sessionTail = Promise.resolve();
 let startup, booting = false, restoreWanted = true, recoveryError = null;
 let activeInstance = null;
-let memories = new BotMemory(), projectSessions = [], configLoad;
+let memories = new BotMemory(), projectSessions = new ProjectSessionStore(), configLoad;
+let legacyProjectSessions = [], sessionStoreError = null;
+let lastArchiveSweepAt = 0, archiveSweepInFlight = null;
+let quietGrants = new Map();
 let legacyMemories = {}, memoryErrors = {};
 let startupError = null;
 let pendingConfiguration = false;
 const uiCalls = new Map();
 const memoryCalls = new Map();
+const quietNoticeRetries = new Map();
+let quietNoticeTimer;
 async function node(method, params = {}, msg) {
   const response = await cindy.node.request({ method, params, timeoutMs: method === 'reply' || method === 'auth/check' ? 120000 : 45000,
     ...(method === 'reply' ? { maxTotalMs: 240000 } : {}),
@@ -24,15 +33,49 @@ async function node(method, params = {}, msg) {
   return unwrapNode(response);
 }
 const router = new ReplyRouter({ targets: cindy.targets, tasks: cindy.tasks, readImages: readGrantedImages,
+  quietGrant: (id, execution) => {
+    const record = quietGrants.get(id);
+    return record?.project === execution.project && record.permissionMode === execution.permissionMode ? record.grant : undefined;
+  },
+  notifyQuietIssue: async (id, issue) => {
+    const name = config.bots.find(bot => bot.id === id)?.name ?? '微信 Bot';
+    const messages = {
+      dispatch: '微信消息转交失败，请打开微信伙伴设置查看状态。',
+      waiting: '微信消息等待确认，请在微信伙伴详情的「后台任务」中处理。',
+      unreplied: '微信消息未收到回复，请在微信伙伴详情的「后台任务」中检查。',
+      reply: '微信回传结果未确认，请先检查微信中的回复。',
+    };
+    const text = `${name} · ${messages[issue]}`;
+    if (quietNoticeTimer !== undefined) {
+      if (issue !== 'waiting') quietNoticeRetries.set(id, text);
+      return false;
+    }
+    const result = await cindy.send({ type: 'notify', tone: 'warning', text });
+    if (result?.ok === true) return true;
+    if (issue === 'waiting' || !result?.message?.startsWith('提示过于频繁')) return false;
+    quietNoticeRetries.set(id, text);
+    if (quietNoticeTimer === undefined) quietNoticeTimer = globalThis.setTimeout(() => {
+      const batch = [...quietNoticeRetries.values()];
+      quietNoticeRetries.clear();
+      quietNoticeTimer = undefined;
+      const retryText = batch.length === 1 ? batch[0] : `${batch.length} 个微信 Bot 有异常，请查看微信伙伴设置或「后台任务」。`;
+      void cindy.send({ type: 'notify', tone: 'warning', text: retryText }).catch(() => {});
+    }, 5100);
+    return false;
+  },
   onProjectSession: sessionId => {
-    const pending = controlTail.then(async () => {
-      if (!projectSessions.includes(sessionId)) projectSessions.push(sessionId);
-      await writeConfig(config);
+    const pending = sessionTail.then(async () => {
+      if (sessionStoreError) fail('SESSION_STORE_FAILED', sessionStoreError);
+      projectSessions.touch(sessionId);
+      await projectSessions.persist(request => cindy.fs(request));
     });
-    controlTail = pending.catch(() => {}); return pending;
+    sessionTail = pending.catch(() => {});
+    void pending.then(() => scheduleArchiveSweep(), () => {});
+    return pending;
   },
   beforeDispatch: entry => {
     if (entry.execution) {
+      if (sessionStoreError) fail('SESSION_STORE_FAILED', sessionStoreError);
       if (memoryErrors[entry.botConfigId]) fail('MEMORY_READ_FAILED', '此 Bot 的记忆读取失败，请在插件设置中检查或清空后重发。');
       const memory = memories.get(entry.botConfigId);
       entry.memory ??= memory.text; entry.memoryRevision ??= memory.revision; return;
@@ -44,34 +87,83 @@ const store = new StateStore({ fs: request => cindy.fs(request), node });
 const guides = new BindingGuides({ targets: cindy.targets, persist: () => writeConfig(config),
   bindSession: (...args) => router.bindSession(...args),
   assertIdle: bot => { if (router.current.has(bot.id)) fail('GUIDE_BUSY', '请等当前微信请求结束，再发送伙伴说明。'); } });
-async function writeConfig(next) {
-  const response = await fetch('/kv', { method: 'PUT', body: JSON.stringify({ ...next, botMemories: legacyMemories, projectSessions, bindingGuides: guides.serialize(next) }) });
+async function writeConfig(next, grants = quietGrants) {
+  const response = await fetch('/kv', { method: 'PUT', body: JSON.stringify({ ...next, botMemories: legacyMemories,
+    ...(legacyProjectSessions.length ? { projectSessions: legacyProjectSessions } : {}),
+    quietGrants: Object.fromEntries([...grants].filter(([id]) => next.bots.some(bot => bot.id === id && bot.quiet))),
+    bindingGuides: guides.serialize(next) }) });
   if (!response.ok) fail('CONFIG_SAVE_FAILED', '配置或伙伴说明回执保存失败，请刷新状态。');
+}
+function sweepArchive({ force = false } = {}) {
+  if (sessionStoreError || !projectSessions.records.size) return Promise.resolve({ archived: 0, skipped: true });
+  const now = Date.now();
+  if (!force && lastArchiveSweepAt > 0 && now - lastArchiveSweepAt < ARCHIVE_SWEEP_INTERVAL_MS)
+    return Promise.resolve({ archived: 0, skipped: true });
+  if (archiveSweepInFlight && !force) return archiveSweepInFlight;
+  const run = sessionTail.then(async () => {
+    if (sessionStoreError) return { archived: 0, skipped: true };
+    const result = await archiveExpiredProjectSessions({
+      store: projectSessions,
+      tasks: cindy.tasks,
+      send: typeof cindy.tasks?.get === 'function' && typeof cindy.send === 'function' ? req => cindy.send(req) : undefined,
+      fs: request => cindy.fs(request),
+      archiveDays: archiveDaysOf(config.execution),
+      getActiveIds: () => router.activeProjectSessionIds(),
+      onArchived: id => router.forgetProjectSession(id),
+    });
+    if (!result.skipped) lastArchiveSweepAt = Date.now();
+    return result;
+  }).catch(() => ({ archived: 0, skipped: true }));
+  sessionTail = run.catch(() => {});
+  archiveSweepInFlight = run.finally(() => { if (archiveSweepInFlight === run) archiveSweepInFlight = null; });
+  return archiveSweepInFlight;
+}
+function scheduleArchiveSweep(options) {
+  void sweepArchive(options).catch(() => {});
 }
 async function targetsReady() {
   if (typeof cindy.targets?.capabilities !== 'function') fail('UNSUPPORTED_CAPABILITY', '当前 Cindy 不支持指定伙伴，请更新宿主。');
   const caps = await cindy.targets.capabilities({});
   if (caps?.delegation?.execution !== true) fail('UNSUPPORTED_CAPABILITY', '伙伴委派执行接口不可用，请检查宿主版本与授权。');
 }
+async function quietSupported() {
+  return supportsQuiet(await cindy.tasks?.capabilities?.({}));
+}
 async function readConfig() {
   const response = await fetch('/kv'); if (!response.ok) fail('CONFIG_READ_FAILED', '无法读取插件配置。');
   const saved = await response.json(); config = validateConfig(saved); router.reset(); router.setConfig(config); guides.load(saved.bindingGuides, config);
-  memories = new BotMemory(saved.botMemories); legacyMemories = { ...memories.records }; memoryErrors = {}; projectSessions = saved.projectSessions ?? [];
+  memories = new BotMemory(saved.botMemories); legacyMemories = { ...memories.records }; memoryErrors = {};
+  legacyProjectSessions = Array.isArray(saved.projectSessions) ? [...new Set(saved.projectSessions.filter(id => typeof id === 'string' && id))] : [];
+  sessionStoreError = null;
+  quietGrants = new Map(Object.entries(saved.quietGrants ?? {}).filter(([, record]) => typeof record?.grant === 'string'));
+  let migratedSessions = false;
+  try {
+    const loaded = await projectSessions.load(request => cindy.fs(request), legacyProjectSessions);
+    if (loaded.hasLegacy) {
+      await projectSessions.persist(request => cindy.fs(request));
+      legacyProjectSessions = [];
+      migratedSessions = true;
+    }
+  } catch (error) {
+    sessionStoreError = error?.message || '读取或迁移项目会话记录失败，请检查插件文件权限。';
+  }
   for (const bot of config.bots) {
     try { await loadBotMemory(request => cindy.fs(request), bot.id, memories); }
     catch (error) { memoryErrors[bot.id] = '记忆读取失败，可清空此 Bot 的记忆后重试。'; }
   }
-  if (saved.botMemories && Object.keys(saved.botMemories).length) {
+  const hasLegacyMemories = !!(saved.botMemories && Object.keys(saved.botMemories).length);
+  if (hasLegacyMemories) {
     for (const id of Object.keys(legacyMemories)) if (!memoryErrors[id]) {
       try { await persistBotMemory(request => cindy.fs(request), id, memories); delete legacyMemories[id]; }
       catch { memoryErrors[id] = '旧记忆迁移失败，原内容仍保留，请检查文件权限。'; }
     }
-    await writeConfig(config);
   }
+  if (hasLegacyMemories || migratedSessions) await writeConfig(config);
 }
 function loadConfig() { return configLoad ??= readConfig().catch(e => { configLoad = null; throw e; }); }
 async function boot() {
   await loadConfig();
+  scheduleArchiveSweep({ force: true });
   const configured = await node('configure', { bots: config.bots }); await bindInstance(configured, true);
 }
 async function bindInstance(state, force = false) {
@@ -133,18 +225,28 @@ async function snapshot() {
     catch (error) { startupError = { code: error.code ?? 'NODE_START_FAILED', message: error.message }; activeInstance = null; restoreWanted = true; }
   }
   if (!activeInstance && !booting && !startupError) void init().catch(() => {});
+if (typeof globalThis.setInterval === 'function') {
+  const archiveTimer = globalThis.setInterval(() => { scheduleArchiveSweep(); }, ARCHIVE_POLL_INTERVAL_MS);
+  archiveTimer?.unref?.();
+}
   let companions = [], capabilityError = null;
   try { companions = (await cindy.targets.list({ targetKind: 'bot' })).targets; }
   catch (err) { capabilityError = { code: err.code ?? 'TARGET_UNAVAILABLE', message: '伙伴列表不可用，仍可停用或删除已有绑定。' }; }
   const bindingGuides = [];
   for (const bot of config.bots) if (!botProjectMode(bot, config.execution)) bindingGuides.push(await guides.refresh(bot));
-  return { plugin: { id: 'wechat-companion', name: '微信伙伴', version: '0.4.5' }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map(bot => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), recoveryError, capabilityError, storageWarning: store.lastWarning };
+  const canRunQuietly = config.bots.length > 0 && await quietSupported().catch(() => false);
+  scheduleArchiveSweep();
+  return { plugin: { id: 'wechat-companion', name: '微信伙伴', version: '0.4.8' }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map(bot => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), canRunQuietly, quietWaiting: router.waitingQuietBots(), recoveryError, capabilityError, storageWarning: store.lastWarning };
 }
 async function command(action, args = {}, msg) {
   await loadConfig();
   if (!['rename_bot', 'save_bot_route', 'retry_connection', 'pick_project', 'list_projects', 'pick_model', 'save_execution', 'clear_memory', 'list_bindings'].includes(action)) await init();
   switch (action) {
-    case 'retry_connection': startupError = null; restoreWanted = true; void init().catch(() => {}); return snapshot();
+    case 'retry_connection': startupError = null; restoreWanted = true; void init().catch(() => {});
+if (typeof globalThis.setInterval === 'function') {
+  const archiveTimer = globalThis.setInterval(() => { scheduleArchiveSweep(); }, ARCHIVE_POLL_INTERVAL_MS);
+  archiveTimer?.unref?.();
+} return snapshot();
     case 'list_projects': return cindy.targets.list({ targetKind: 'project' });
     case 'pick_project': {
       if (typeof cindy.workspace !== 'function') fail('UNSUPPORTED_CAPABILITY', '当前 Cindy 不支持选择项目目录，请更新后重试。');
@@ -175,14 +277,29 @@ async function command(action, args = {}, msg) {
       if (router.current.has(previous.id)) fail('ROUTE_BUSY', '请等此 Bot 当前请求结束，再修改回答方式或模型。');
       const bot = { ...previous, ...(args.mode !== undefined ? { mode: args.mode } : {}),
         ...(args.companionId !== undefined ? { companionId: args.companionId } : {}),
-        ...(args.execution !== undefined ? { execution: args.execution } : {}) };
+        ...(args.execution !== undefined ? { execution: args.execution } : {}),
+        ...(args.quiet !== undefined ? { quiet: args.quiet } : {}) };
       if (bot.mode === 'project' && !bot.companionId) bot.companionId = `project-${bot.id}`;
       if (bot.mode === 'companion' && (!bot.companionId || bot.companionId === `project-${bot.id}`)) fail('INVALID_CONFIG', '请先选择一位回答伙伴。');
       const next = validateConfig({ ...config, bots: config.bots.map(item => item.id === bot.id ? bot : item) });
+      if (args.quiet !== undefined && !botProjectMode(bot, next.execution))
+        fail('INVALID_CONFIG', '仅项目模式支持静默运行。');
       if (bot.mode === 'companion') await cindy.targets.resolve({ target: { kind: 'bot', id: bot.companionId } });
       const execution = botExecution(bot, next.execution);
-      if (execution) await cindy.targets.resolve({ target: { kind: 'project', id: execution.project } });
-      await writeConfig(next); config = next; router.setConfig(config);
+      if (execution && (args.quiet !== false || args.mode !== undefined || args.execution !== undefined))
+        await cindy.targets.resolve({ target: { kind: 'project', id: execution.project } });
+      const grants = new Map(quietGrants);
+      if (args.quiet !== undefined) grants.delete(bot.id);
+      if (args.quiet === true) {
+        if (!await quietSupported()) fail('QUIET_UNAVAILABLE', '当前 Cindy 不支持创建 IM 后台任务。');
+        if (!execution) fail('INVALID_CONFIG', '请先为此 Bot 选择项目和模型。');
+        const imProject = await quietProject(cindy.tasks, execution.project);
+        const result = await cindy.tasks.confirmImPermission({ imProject, permissionMode: execution.permissionMode,
+          conversation: { label: bot.name, kind: 'direct' }, ...(msg?.mobilePageId ? { mobilePageId: msg.mobilePageId } : {}) });
+        if (result?.granted !== true) fail('CONFIRMATION_REQUIRED', '未确认权限，静默运行设置未更改。');
+        if (result.grant) grants.set(bot.id, { project: execution.project, permissionMode: execution.permissionMode, grant: result.grant });
+      }
+      await writeConfig(next, grants); quietGrants = grants; config = next; router.setConfig(config);
       if (previous.companionId !== bot.companionId || previous.enabled !== next.bots.find(item => item.id === bot.id).enabled) pendingConfiguration = true;
       return { config };
     }
@@ -195,6 +312,7 @@ async function command(action, args = {}, msg) {
       }
       await writeConfig(next); config = next; router.setConfig(config);
       if (needsConfigure) pendingConfiguration = true;
+      if (args.archiveDays !== undefined) scheduleArchiveSweep({ force: true });
       return { config };
     }
     case 'clear_memory': {
@@ -207,9 +325,11 @@ async function command(action, args = {}, msg) {
     case 'read_wechat_memory':
     case 'remember_wechat': {
       const sessionId = msg?.args?.session_context?.session_id;
-      const candidates = [...router.current.values()].map(id => router.requests.get(id)).filter(entry => entry?.execution && entry.state === 'accepted' && entry.sessionId === sessionId);
+      const candidates = [...router.current.values()].map(id => router.requests.get(id)).filter(entry =>
+        entry?.execution && ['accepted', 'dispatching'].includes(entry.state) && entry.sessionId === sessionId);
       if (!sessionId || candidates.length !== 1) fail('WRONG_COMPANION', '当前会话没有唯一有效的微信请求。');
       const entry = candidates[0];
+      if (entry.state === 'dispatching') await entry.accepted;
       if (Date.now() - entry.createdAt > 30 * 60000) fail('REQUEST_EXPIRED', '当前微信请求已过期。');
       if (msg?.callId) {
         const pinned = memoryCalls.get(msg.callId);
@@ -296,9 +416,17 @@ channel.onmessage = async ({ data }) => {
   channel.postMessage({ type: 'ui-response', id: data.id, ...await uiCalls.get(data.id) });
 };
 cindy.onHostMessage(async msg => {
+  if (msg.type === 'event' && ['did-approval-start', 'did-approval-end', 'did-user-input-start', 'did-user-input-end'].includes(msg.name)) {
+    router.quietInteraction(msg.data?.sessionId, msg.data?.requestId, msg.name.endsWith('-start'));
+    return;
+  }
   if (msg.type === 'event' && msg.name === 'node-status') {
     if (msg.state === 'crashed' || msg.state === 'stopped') { restoreWanted = true; activeInstance = null; inboundImages.clear(); router.reset(); }
     if (msg.state === 'starting' && restoreWanted && !booting) void init().catch(() => {});
+if (typeof globalThis.setInterval === 'function') {
+  const archiveTimer = globalThis.setInterval(() => { scheduleArchiveSweep(); }, ARCHIVE_POLL_INTERVAL_MS);
+  archiveTimer?.unref?.();
+}
     return;
   }
   if (msg.type === 'event' && msg.name === 'node-notification' && msg.params?.instanceId !== activeInstance) return;
@@ -336,15 +464,24 @@ cindy.onHostMessage(async msg => {
   if (msg.type !== 'tool-call') return;
   try {
     await loadConfig(); let result;
-    if (projectSessions.includes(msg.args.session_context?.session_id) && !['reply_to_wechat', 'remember_wechat', 'read_wechat_memory'].includes(msg.tool))
-      fail('WRONG_COMPANION', '微信项目任务只能回传当前请求或更新自身记忆。');
+    const callerSessionId = msg.args.session_context?.session_id;
+    const checkProjectCaller = () => isProjectSession(callerSessionId, {
+      store: projectSessions,
+      tasks: cindy.tasks,
+      send: typeof cindy.tasks?.get === 'function' && typeof cindy.send === 'function' ? req => cindy.send(req) : undefined,
+      activeIds: router.activeProjectSessionIds(),
+      legacyIds: legacyProjectSessions,
+    });
+    if (!['reply_to_wechat', 'remember_wechat', 'read_wechat_memory'].includes(msg.tool) && await checkProjectCaller())
+      fail('WRONG_COMPANION', msg.tool === 'send_to_wechat'
+        ? '微信项目任务只能回传当前请求，不能主动发送。'
+        : '微信项目任务只能回传当前请求或更新自身记忆。');
     if (msg.tool === 'reply_to_wechat') {
       await init();
-      result = await router.reply(msg.args.request_id, msg.args.text, msg.args.session_context?.session_id, msg, msg.args.attachments);
+      result = await router.reply(msg.args.request_id, msg.args.text, callerSessionId, msg, msg.args.attachments);
     } else if (msg.tool === 'send_to_wechat') {
       await init();
-      if (projectSessions.includes(msg.args.session_context?.session_id)) fail('WRONG_COMPANION', '微信项目任务只能回传当前请求，不能主动发送。');
-      result = await router.send(msg.args, msg.args.session_context?.session_id, msg,
+      result = await router.send(msg.args, callerSessionId, msg,
         (params, context) => node('send/prepare', params, context));
     } else result = await controlled(msg.tool, msg.args, msg);
     const images = result?.qrPngBase64 ? [{ data: result.qrPngBase64 }] : undefined;
@@ -356,3 +493,7 @@ cindy.onHostMessage(async msg => {
   }
 });
 void init().catch(() => {});
+if (typeof globalThis.setInterval === 'function') {
+  const archiveTimer = globalThis.setInterval(() => { scheduleArchiveSweep(); }, ARCHIVE_POLL_INTERVAL_MS);
+  archiveTimer?.unref?.();
+}

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateConfig, ReplyRouter } from '../src/core.mjs';
 const route = { agentKind: 'codex', providerId: 'local', model: 'test', effort: 'high', fastMode: false };
+const quietCaps = { hiddenTasks: true, imProjects: true, imProjectOverrides: true, messageAttachments: { kinds: ['image'] } };
+const imProjects = async () => ({ projects: [{ id: 'C:\\Project', directory: 'C:\\Project' }] });
 const config = { execution: { project: 'C:/project', route }, bots: [
   { id: 'a', name: 'A', companionId: 'a-partner', enabled: true },
   { id: 'b', name: 'B', companionId: 'b-partner', enabled: true }] };
@@ -72,4 +74,126 @@ test('window validates bounds and renews after expiry', async () => {
  router.setConfig(config);
  for(let n=0;n<3;n++){now=n===2?4*3600000:n*3600000;await router.receive({requestId:String(n),botConfigId:'a',peerId:'p',text:'hello',generation:1});await router.reply(String(n),'answer',n===2?'t3':'t1');}
  assert.equal(sent[0].permissionMode,'bypassPermissions');assert.equal(sent[1].target.kind,'task');assert.equal(sent[1].permissionMode,undefined);assert.equal(sent[2].target.kind,'project');router.reset();
+});
+
+test('quiet project tasks keep the original route and reuse only an active hidden task', async () => {
+  const sent = [], created = [], replies = [], notices = [], normal = [];
+  const tasks = new Map();
+  const router = new ReplyRouter({
+    targets: { resolve: async () => {}, send: async message => { normal.push(message); return { accepted: true, taskId: 'normal' }; } },
+    tasks: { capabilities: async () => ({ ...quietCaps, messageContext: true, createPermissionMode: true }), imProjects,
+      create: async request => {
+        created.push(request);
+        const task = { taskId: `task-${created.length}`, revision: 7, status: 'active', hidden: true };
+        tasks.set(task.taskId, task); return { ...task };
+      },
+      get: async ({ taskId }) => ({ ...tasks.get(taskId) }),
+      send: async message => { sent.push(message); return { taskId: message.taskId, runId: message.requestKey }; } },
+    quietGrant: () => 'confirmed-grant',
+    nodeReply: async reply => replies.push(reply), rejectInbound: async () => {},
+    notifyQuietIssue: async (...args) => notices.push(args),
+  });
+  router.setConfig(validateConfig({ ...config, bots: [{ ...config.bots[0], quiet: true }, config.bots[1]] }));
+  const image = { base64: 'aW1hZ2U=', name: 'image.png' };
+  const receive = (requestId, botConfigId = 'a', attachments) =>
+    router.receive({ requestId, botConfigId, peerId: 'peer', text: '你好', generation: 1, attachments });
+  await receive('first', 'a', [image]);
+  await router.reply('first', 'one', 'task-1');
+  await receive('follow-up');
+  await router.reply('follow-up', 'two', 'task-1');
+  tasks.get('task-1').hidden = false;
+  await receive('after-reveal');
+  await receive('normal', 'b');
+  assert.deepEqual(sent.map(message => [message.taskId, message.expectedRevision]), [['task-1', 7], ['task-1', 7], ['task-2', 7]]);
+  assert.deepEqual(created.map(request => [request.hidden, request.imProject]), [[true, 'C:\\Project'], [true, 'C:\\Project']]);
+  assert.deepEqual(normal[0].target, { kind: 'project', id: 'C:/project' });
+  assert.deepEqual(sent[0].attachments, [image]);
+  assert.equal(sent[0].text, '你好');
+  assert.deepEqual(created[0].imOverride, { route, permissionMode: 'bypassPermissions', permissionGrant: 'confirmed-grant' });
+  assert.deepEqual(replies.map(reply => reply.text), ['one', 'two']);
+  assert.deepEqual(notices, []);
+  router.reset();
+});
+
+test('quiet runs alert once while awaiting action and report a failed run without a reply', async () => {
+  const timers = [], notices = [], rejected = [];
+  const task = { taskId: 'task-1', revision: 1, hidden: true, status: 'active' };
+  let status = 'running';
+  const router = new ReplyRouter({
+    tasks: { capabilities: async () => quietCaps, imProjects, create: async () => task, get: async () => task,
+      send: async () => ({ taskId: 'task-1', runId: 'run-1' }),
+      getRun: async () => ({ taskId: 'task-1', runId: 'run-1', status }) },
+    notifyQuietIssue: async (...args) => { notices.push(args); return true; },
+    rejectInbound: async (...args) => rejected.push(args),
+    setTimer: callback => timers.push(callback),
+  });
+  router.setConfig(validateConfig({ ...config, bots: [{ ...config.bots[0], quiet: true }] }));
+  await router.receive({ requestId: 'current', botConfigId: 'a', text: 'hello', generation: 1 });
+  router.quietInteraction('another-task', 'unrelated', true);
+  router.quietInteraction('task-1', 'approval', true);
+  await timers.shift()();
+  await timers.shift()();
+  assert.deepEqual(notices, [['a', 'waiting']]);
+  assert.deepEqual(router.waitingQuietBots(), ['a']);
+  status = 'failed';
+  await timers.shift()();
+  assert.deepEqual(rejected, [['current', 'FAILED_WITHOUT_REPLY']]);
+  assert.deepEqual(notices, [['a', 'waiting'], ['a', 'unreplied']]);
+  assert.deepEqual(router.waitingQuietBots(), []);
+});
+
+test('an uncertain IM send reuses the same task, revision and request key without merging a newer WeChat input', async () => {
+  const timers = [], sends = [], rejected = [];
+  let creates = 0;
+  const task = { taskId: 'quiet-task', revision: 3, hidden: true, status: 'active' };
+  const router = new ReplyRouter({
+    tasks: { capabilities: async () => quietCaps, imProjects, get: async () => task,
+      create: async () => { creates++; return task; },
+      send: async request => {
+        sends.push(request);
+        if (sends.length === 1) throw Object.assign(new Error('lost acknowledgement'), { code: 'DELIVERY_UNCERTAIN' });
+        return { taskId: task.taskId, runId: request.requestKey };
+      } },
+    rejectInbound: async (...args) => rejected.push(args),
+    setTimer: callback => { timers.push(callback); return callback; },
+    clearTimer: callback => { const index = timers.indexOf(callback); if (index >= 0) timers.splice(index, 1); },
+    nodeReply: async () => {},
+  });
+  router.setConfig(validateConfig({ ...config, bots: [{ ...config.bots[0], quiet: true }] }));
+  const receive = (requestId, text) => router.receive({ requestId, text, botConfigId: 'a', peerId: 'peer', generation: 1 });
+  await receive('first', 'first message');
+  await receive('second', 'second message');
+  await timers.shift()();
+  assert.deepEqual(sends[1], sends[0]);
+  assert.equal(creates, 1);
+  await router.reply('first', 'first reply', task.taskId);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sends[2].requestKey, 'wx-second');
+  assert.equal(sends[2].text, 'second message');
+  assert.deepEqual(rejected, []);
+  router.reset();
+});
+
+test('an uncertain IM creation replays the original title after the Bot is renamed', async () => {
+  const timers = [], creates = [];
+  const task = { taskId: 'quiet-task', revision: 1, hidden: true, status: 'active' };
+  const router = new ReplyRouter({
+    tasks: { capabilities: async () => quietCaps, imProjects, get: async () => task,
+      create: async request => {
+        creates.push(request);
+        if (creates.length === 1) throw new Error('lost acknowledgement');
+        return task;
+      },
+      send: async () => ({ taskId: task.taskId, runId: 'run-1' }) },
+    rejectInbound: async () => {},
+    setTimer: callback => { timers.push(callback); return callback; },
+    clearTimer: () => {},
+  });
+  const first = { ...config.bots[0], quiet: true };
+  router.setConfig(validateConfig({ ...config, bots: [first] }));
+  await router.receive({ requestId: 'first', text: 'hello', botConfigId: 'a', generation: 1 });
+  router.setConfig(validateConfig({ ...config, bots: [{ ...first, name: 'Renamed' }] }));
+  await timers.shift()();
+  assert.deepEqual(creates[1], creates[0]);
+  router.reset();
 });

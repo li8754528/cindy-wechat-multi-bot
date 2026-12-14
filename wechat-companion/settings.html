@@ -26,7 +26,8 @@
     <label for="default-project">项目</label><select id="default-project"><option value="">请选择项目</option></select>
     <div class="actions"><button id="load-projects" type="button">刷新项目</button><button id="pick-project" type="button">选择目录</button><button id="pick-model" type="button">选择模型与推理档位</button></div>
     <p class="muted">选择目录会在 Cindy 中打开该项目，可能创建一个空任务；不会启动 AI。</p>
-    <label>会话续聊时限（小时）<input id="session-hours" type="number" min="1" max="24" value="2"></label><label>新任务权限<select id="permission-mode"><option value="bypassPermissions">完全访问</option><option value="auto">自动审批</option><option value="ask">询问</option></select></label>
+    <label>会话续聊时限（小时）<input id="session-hours" type="number" min="1" max="24" value="2"></label><label>自动归档旧会话（天）<input id="archive-days" type="number" min="1" max="7" value="3"></label><label>新任务权限<select id="permission-mode"><option value="bypassPermissions">完全访问</option><option value="auto">自动审批</option><option value="ask">询问</option></select></label>
+    <p class="muted">超过设定天数（1–7 天）未活跃的项目与后台会话会自动归档，移入对应项目的「已归档」会话列表中可随时查看。</p>
     <p id="execution-summary" class="muted"></p>
   </section>
   <div id="recovery" class="recovery" hidden>

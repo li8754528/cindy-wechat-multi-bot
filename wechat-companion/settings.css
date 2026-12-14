@@ -16,6 +16,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px 
 .primary { font-weight: 650; border-color: var(--text-primary, currentColor); }
 .danger, .error { color: var(--color-error, var(--text-primary, currentColor)); }
 .muted { color: var(--text-secondary, currentColor); font-size: 13px; }
+.quiet-setting { display: inline-flex; align-items: center; gap: 8px; margin-top: 8px; }
+.quiet-setting input { margin: 0; accent-color: var(--text-primary, currentColor); }
 .intro { margin-bottom: 24px; }
 .intro > p:first-child { font-size: 19px; font-weight: 650; margin-bottom: 5px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }

@@ -1,19 +1,246 @@
 (() => {
+  // src/project-sessions.mjs
+  var PROJECT_SESSIONS_PATH = "project-sessions-v1.json";
+  var DEFAULT_ARCHIVE_DAYS = 3;
+  var MIN_ARCHIVE_DAYS = 1;
+  var MAX_ARCHIVE_DAYS = 7;
+  var DAY_MS = 24 * 60 * 60 * 1e3;
+  var MAX_ARCHIVED_RETAINED = 1e4;
+  var validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 256;
+  var storeError = (message, code = "SESSION_STORE_FAILED") => Object.assign(new Error(message), { code });
+  var ProjectSessionStore = class _ProjectSessionStore {
+    constructor() {
+      this.records = /* @__PURE__ */ new Map();
+    }
+    clear() {
+      this.records.clear();
+    }
+    has(sessionId) {
+      return validId(sessionId) && this.records.has(sessionId);
+    }
+    get(sessionId) {
+      return this.records.get(sessionId);
+    }
+    touch(sessionId, at = Date.now()) {
+      if (!validId(sessionId)) throw storeError("\u65E0\u6548\u7684\u9879\u76EE\u4F1A\u8BDD\u6807\u8BC6\u3002");
+      const prev = this.records.get(sessionId);
+      const nextAt = Number.isFinite(at) ? Math.max(0, Math.floor(at)) : Date.now();
+      this.records.set(sessionId, { lastActiveAt: prev ? Math.max(prev.lastActiveAt, nextAt) : nextAt, archived: false });
+    }
+    markArchived(sessionId, at = Date.now()) {
+      const prev = this.records.get(sessionId);
+      if (!prev) return;
+      const archivedAt = Number.isFinite(at) ? Math.max(0, Math.floor(at)) : Date.now();
+      this.records.set(sessionId, { ...prev, archived: true, archivedAt });
+    }
+    remove(sessionId) {
+      return this.records.delete(sessionId);
+    }
+    importLegacy(sessionIds, at = Date.now()) {
+      if (!Array.isArray(sessionIds)) return false;
+      let added = false;
+      const stamp = Number.isFinite(at) ? Math.max(0, Math.floor(at)) : Date.now();
+      for (const id of sessionIds) {
+        if (!validId(id) || this.records.has(id)) continue;
+        this.records.set(id, { lastActiveAt: stamp, archived: false });
+        added = true;
+      }
+      return added;
+    }
+    dueForArchive(archiveDays = DEFAULT_ARCHIVE_DAYS, now = Date.now(), activeIds = /* @__PURE__ */ new Set()) {
+      const days = Number.isInteger(archiveDays) && archiveDays >= MIN_ARCHIVE_DAYS && archiveDays <= MAX_ARCHIVE_DAYS ? archiveDays : DEFAULT_ARCHIVE_DAYS;
+      const cutoff = now - days * DAY_MS;
+      const due = [];
+      for (const [id, record] of this.records) {
+        if (record.archived || activeIds.has(id)) continue;
+        if (record.lastActiveAt <= cutoff) due.push({ id, lastActiveAt: record.lastActiveAt });
+      }
+      due.sort((a, b) => a.lastActiveAt - b.lastActiveAt);
+      return due.map((item) => item.id);
+    }
+    pruneArchived(maxRetained = MAX_ARCHIVED_RETAINED) {
+      const archived = [];
+      for (const [id, record] of this.records) if (record.archived) archived.push({ id, at: record.archivedAt ?? record.lastActiveAt });
+      if (archived.length <= maxRetained) return 0;
+      archived.sort((a, b) => a.at - b.at);
+      const excess = archived.length - maxRetained;
+      for (let i = 0; i < excess; i++) this.records.delete(archived[i].id);
+      return excess;
+    }
+    serialize() {
+      const sessions = /* @__PURE__ */ Object.create(null);
+      for (const [id, record] of this.records) {
+        sessions[id] = {
+          lastActiveAt: record.lastActiveAt,
+          archived: record.archived === true,
+          ...record.archived === true && Number.isFinite(record.archivedAt) ? { archivedAt: record.archivedAt } : {}
+        };
+      }
+      return { schemaVersion: 1, sessions };
+    }
+    async load(fs, legacyIds = [], at = Date.now()) {
+      const next = new _ProjectSessionStore();
+      const result = await fs({ op: "read", root: "data", path: PROJECT_SESSIONS_PATH });
+      if (result?.errorCode !== "NOT_FOUND") {
+        if (!result?.ok) throw storeError("\u8BFB\u53D6\u9879\u76EE\u4F1A\u8BDD\u8BB0\u5F55\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6587\u4EF6\u6743\u9650\u3002");
+        let parsed;
+        try {
+          parsed = JSON.parse(result.content);
+        } catch {
+          throw storeError("\u9879\u76EE\u4F1A\u8BDD\u8BB0\u5F55\u6587\u4EF6\u635F\u574F\uFF0C\u672A\u8986\u76D6\u539F\u6587\u4EF6\u3002");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !parsed.sessions || typeof parsed.sessions !== "object" || Array.isArray(parsed.sessions))
+          throw storeError("\u9879\u76EE\u4F1A\u8BDD\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\uFF0C\u672A\u8986\u76D6\u539F\u6587\u4EF6\u3002");
+        for (const [id, record] of Object.entries(parsed.sessions)) {
+          if (!validId(id) || !record || typeof record !== "object" || Array.isArray(record)) continue;
+          const lastActiveAt = Number.isFinite(record.lastActiveAt) && record.lastActiveAt >= 0 ? Math.floor(record.lastActiveAt) : at;
+          const archived = record.archived === true;
+          const archivedAt = archived && Number.isFinite(record.archivedAt) && record.archivedAt >= 0 ? Math.floor(record.archivedAt) : void 0;
+          next.records.set(id, { lastActiveAt, archived, ...archivedAt !== void 0 ? { archivedAt } : {} });
+        }
+      }
+      const imported = next.importLegacy(legacyIds, at);
+      this.records = next.records;
+      return { imported, hasLegacy: Array.isArray(legacyIds) && legacyIds.length > 0 };
+    }
+    async persist(fs, { canPruneArchived = false, maxArchivedRetained = MAX_ARCHIVED_RETAINED } = {}) {
+      if (canPruneArchived) this.pruneArchived(maxArchivedRetained);
+      const result = await fs({ op: "write", root: "data", path: PROJECT_SESSIONS_PATH, content: JSON.stringify(this.serialize()) });
+      if (!result?.ok) throw storeError("\u4FDD\u5B58\u9879\u76EE\u4F1A\u8BDD\u8BB0\u5F55\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6587\u4EF6\u6743\u9650\u3002");
+    }
+  };
+  async function readHostTask(taskId, { tasks, send } = {}) {
+    if (typeof send === "function") {
+      const response = await send({ type: "tasks-request", kind: "get", taskId });
+      if (response?.ok === true) return { found: true, task: response.data };
+      if (response?.ok === false) return { found: false, code: response.error?.code };
+    }
+    if (typeof tasks?.get !== "function") return { found: false, code: "UNAVAILABLE" };
+    try {
+      return { found: true, task: await tasks.get({ taskId }) };
+    } catch (error) {
+      return { found: false, code: error?.code, error };
+    }
+  }
+  async function isProjectSession(sessionId, { store: store2, tasks, send, activeIds, legacyIds } = {}) {
+    if (!validId(sessionId)) return false;
+    if (store2?.has(sessionId) || activeIds?.has(sessionId) || legacyIds?.includes(sessionId)) return true;
+    if (typeof send !== "function" && typeof tasks?.get !== "function") return false;
+    const result = await readHostTask(sessionId, { tasks, send });
+    if (result.found) return result.task?.taskId === sessionId;
+    if (result.code === "TASK_NOT_FOUND" || result.code === "PERMISSION_DENIED" || result.code === "UNAVAILABLE") return false;
+    throw result.error ?? storeError("\u65E0\u6CD5\u6838\u5B9E\u5F53\u524D\u4F1A\u8BDD\u5F52\u5C5E\uFF0C\u672A\u6267\u884C\u64CD\u4F5C\u3002", result.code || "SOURCE_UNCERTAIN");
+  }
+  async function archiveExpiredProjectSessions({
+    store: store2,
+    tasks,
+    send,
+    fs,
+    archiveDays = DEFAULT_ARCHIVE_DAYS,
+    getActiveIds = () => /* @__PURE__ */ new Set(),
+    onArchived,
+    now = Date.now,
+    maxPerPass = 20,
+    maxArchivedRetained = MAX_ARCHIVED_RETAINED
+  }) {
+    if (!store2 || typeof tasks?.capabilities !== "function" || typeof tasks?.get !== "function" || typeof tasks?.archive !== "function")
+      return { archived: 0, skipped: true };
+    let caps;
+    try {
+      caps = await tasks.capabilities({});
+    } catch {
+      return { archived: 0, skipped: true };
+    }
+    if (!Array.isArray(caps?.operations) || !caps.operations.includes("archive")) return { archived: 0, skipped: true };
+    const canReveal = caps.hiddenTasks === true && caps.operations.includes("setHidden") && typeof tasks.setHidden === "function";
+    const canPruneArchived = caps.operations.includes("get") && typeof tasks.get === "function";
+    const due = store2.dueForArchive(archiveDays, now(), getActiveIds()).slice(0, maxPerPass);
+    if (!due.length) return { archived: 0, hasMore: false };
+    let archived = 0, dirty = false;
+    for (const taskId of due) {
+      if (getActiveIds().has(taskId)) continue;
+      let lookup;
+      try {
+        lookup = await readHostTask(taskId, { tasks, send });
+      } catch {
+        continue;
+      }
+      if (!lookup.found) {
+        if (lookup.code === "TASK_NOT_FOUND") {
+          store2.remove(taskId);
+          dirty = true;
+        }
+        continue;
+      }
+      const task = lookup.task;
+      if (!task || task.status === "deleted") {
+        store2.remove(taskId);
+        dirty = true;
+        continue;
+      }
+      if (task.status !== "archived") {
+        try {
+          await tasks.archive({ taskId });
+        } catch {
+          continue;
+        }
+      }
+      if (task.hidden === true && canReveal) {
+        try {
+          await tasks.setHidden({ taskId, hidden: false });
+        } catch {
+          continue;
+        }
+      }
+      store2.markArchived(taskId, now());
+      onArchived?.(taskId);
+      archived++;
+      dirty = true;
+    }
+    if (dirty) await store2.persist(fs, { canPruneArchived, maxArchivedRetained });
+    return { archived, hasMore: due.length === maxPerPass };
+  }
+
   // src/project-settings.mjs
   var executionReady = (value) => !!value?.project?.trim() && !!value?.route;
+  var supportsQuiet = (caps) => caps?.hiddenTasks === true && caps.imProjects === true && caps.imProjectOverrides === true;
+  var comparablePath = (path) => /^[a-z]:[\\/]|^\\\\/i.test(path) ? path.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase() : path.replace(/\/+$/, "");
+  async function quietProject(tasks, project) {
+    const { projects } = await tasks.imProjects({});
+    const selected = projects.find((item) => item.directory && comparablePath(item.directory) === comparablePath(project));
+    if (!selected) fail("QUIET_PROJECT_UNAVAILABLE", "\u6B64\u76EE\u5F55\u5C1A\u672A\u51FA\u73B0\u5728 Cindy \u7684 IM \u9879\u76EE\u5217\u8868\u4E2D\uFF0C\u8BF7\u5148\u767B\u8BB0\u8BE5\u9879\u76EE\u3002");
+    return selected.id;
+  }
   function botExecution(bot, defaults) {
     if (bot.mode === "companion") return void 0;
-    const value = { project: bot.execution?.project || defaults?.project || "", route: bot.execution?.route || defaults?.route || null, sessionHours: defaults?.sessionHours ?? 2, permissionMode: defaults?.permissionMode ?? "bypassPermissions" };
+    const value = {
+      project: bot.execution?.project || defaults?.project || "",
+      route: bot.execution?.route || defaults?.route || null,
+      sessionHours: defaults?.sessionHours ?? 2,
+      permissionMode: defaults?.permissionMode ?? "bypassPermissions",
+      ...bot.quiet === true ? { quiet: true } : {}
+    };
     return executionReady(value) ? value : void 0;
   }
   var botProjectMode = (bot, defaults) => bot.mode === "project" || !bot.mode && executionReady(defaults);
+  var archiveDaysOf = (execution) => {
+    const value = execution?.archiveDays;
+    return Number.isInteger(value) && value >= MIN_ARCHIVE_DAYS && value <= MAX_ARCHIVE_DAYS ? value : DEFAULT_ARCHIVE_DAYS;
+  };
   function projectSettings(value) {
     if (value === void 0 || value === null) return null;
     if (typeof value !== "object" || Array.isArray(value) || typeof value.project !== "string" || value.project.length > 2e3 || value.project.includes("\0"))
       fail("INVALID_CONFIG", "\u8BF7\u9009\u62E9\u6709\u6548\u7684\u9ED8\u8BA4\u9879\u76EE\u3002");
     const sessionHours = value.sessionHours ?? 2;
     if (!Number.isInteger(sessionHours) || sessionHours < 1 || sessionHours > 24) fail("INVALID_CONFIG", "\u4F1A\u8BDD\u65F6\u9650\u987B\u4E3A 1\u201324 \u5C0F\u65F6\u3002");
-    const options = { ...value.sessionHours !== void 0 ? { sessionHours } : {}, ...value.permissionMode ? { permissionMode: value.permissionMode } : {} };
+    const archiveDays = value.archiveDays === void 0 ? DEFAULT_ARCHIVE_DAYS : value.archiveDays;
+    if (!Number.isInteger(archiveDays) || archiveDays < MIN_ARCHIVE_DAYS || archiveDays > MAX_ARCHIVE_DAYS)
+      fail("INVALID_CONFIG", `\u81EA\u52A8\u5F52\u6863\u5929\u6570\u987B\u4E3A ${MIN_ARCHIVE_DAYS}\u2013${MAX_ARCHIVE_DAYS} \u5929\u3002`);
+    const options = {
+      ...value.sessionHours !== void 0 ? { sessionHours } : {},
+      ...value.archiveDays !== void 0 ? { archiveDays } : {},
+      ...value.permissionMode ? { permissionMode: value.permissionMode } : {}
+    };
     if (value.permissionMode && !["ask", "auto", "bypassPermissions"].includes(value.permissionMode)) fail("INVALID_CONFIG", "\u65E0\u6548\u6743\u9650\u3002");
     const r = value.route;
     if (r === void 0 || r === null) return { project: value.project.trim(), route: null, ...options };
@@ -44,6 +271,7 @@
       ids.add(bot.id);
       if (bot.companionId) companions.add(bot.companionId);
       if (bot.mode !== void 0 && !["project", "companion"].includes(bot.mode)) fail("INVALID_CONFIG", "\u8BF7\u9009\u62E9\u9879\u76EE\u6216\u4F19\u4F34\u6A21\u5F0F\u3002");
+      if (bot.quiet !== void 0 && typeof bot.quiet !== "boolean") fail("INVALID_CONFIG", "\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u65E0\u6548\u3002");
       const ownExecution = projectSettings(bot.execution);
       return {
         id: bot.id,
@@ -51,6 +279,7 @@
         companionId: bot.companionId,
         ...bot.mode ? { mode: bot.mode } : {},
         ...ownExecution ? { execution: ownExecution } : {},
+        ...bot.quiet === true ? { quiet: true } : {},
         enabled: bot.enabled && (!!botExecution(bot, execution) || bot.companionId !== `project-${bot.id}`)
       };
     }) };
@@ -58,16 +287,29 @@
   var DISPATCH_RETRY_DELAYS = [3 * 6e4, 10 * 6e4];
   var NON_RETRYABLE_DISPATCH = /* @__PURE__ */ new Set([
     "MEMORY_READ_FAILED",
+    "SESSION_STORE_FAILED",
     "PERMISSION_DENIED",
     "UNSUPPORTED_CAPABILITY",
+    "QUIET_UNAVAILABLE",
     "INVALID_PARAMS",
     "INVALID_INPUT",
     "BINDING_CHANGED",
     "STALE_CONNECTION",
     "REQUEST_EXPIRED",
     "REQUEST_KEY_CONFLICT",
-    "SUPERSEDED"
+    "SUPERSEDED",
+    "TARGET_NOT_HIDDEN",
+    "QUIET_PROJECT_UNAVAILABLE",
+    "CONFIRMATION_REQUIRED",
+    "REVISION_CONFLICT",
+    "PROJECT_MISMATCH"
   ]);
+  var taskTerminal = {
+    completed: "COMPLETED_WITHOUT_REPLY",
+    failed: "FAILED_WITHOUT_REPLY",
+    cancelled: "CANCELLED_WITHOUT_REPLY",
+    interrupted: "INTERRUPTED_WITHOUT_REPLY"
+  };
   var matchesTarget = (receipt, entry) => entry.dispatchTarget ? receipt.target?.kind === entry.dispatchTarget.kind && receipt.target.id === entry.dispatchTarget.id : entry.execution ? receipt.target?.kind === "project" && receipt.target.id === entry.execution.project : receipt.target?.kind === "bot" && receipt.target.id === entry.companionId;
   var ReplyRouter = class {
     constructor({
@@ -80,6 +322,8 @@
       },
       onProjectSession = async () => {
       },
+      notifyQuietIssue = async () => false,
+      quietGrant = () => void 0,
       setTimer = (...args) => globalThis.setTimeout(...args),
       clearTimer = (...args) => globalThis.clearTimeout(...args),
       now = Date.now
@@ -91,6 +335,8 @@
       this.readImages = readImages;
       this.beforeDispatch = beforeDispatch;
       this.onProjectSession = onProjectSession;
+      this.notifyQuietIssue = notifyQuietIssue;
+      this.quietGrant = quietGrant;
       this.setTimer = setTimer;
       this.clearTimer = clearTimer;
       this.now = now;
@@ -190,6 +436,7 @@
       const blocker = this.requests.get(this.current.get(message.botConfigId));
       const old = blocker?.state === "withdrawing" ? [...this.requests.values()].find((entry) => entry.botConfigId === message.botConfigId && entry.state === "queued") : blocker;
       if (!old || !["retry_wait", "queued"].includes(old.state) || !message.peerId || old.peerId !== message.peerId || old.generation !== message.generation) return message;
+      if (old.execution?.quiet && old.sendAttempted) return message;
       const entries = [...this.requests.values()].filter((entry) => entry.botConfigId === message.botConfigId && (entry === old || entry.state === "queued"));
       if (entries.some((entry) => entry.peerId !== message.peerId || entry.generation !== message.generation)) return message;
       const signature = (part) => JSON.stringify([part.text, (part.attachments ?? []).map((image) => image.base64)]);
@@ -292,6 +539,10 @@
         return;
       }
       const entry = { ...message, execution, companionId: bot.companionId, createdAt: this.now(), state: "queued" };
+      if (execution?.quiet) {
+        entry.permissionGrant = this.quietGrant(bot.id, execution);
+        entry.quietTitle = "\u5FAE\u4FE1 \xB7 " + bot.name;
+      }
       this.requests.set(message.requestId, entry);
       const previous = this.lanes.get(entry.botConfigId);
       entry.done = new Promise((resolve) => {
@@ -332,6 +583,41 @@
         ...entry.state === "withdrawing" ? { withdrawing: true } : {}
       }));
     }
+    waitingQuietBots() {
+      return [...this.current.values()].map((id) => this.requests.get(id)).filter((entry) => entry?.execution?.quiet && entry.interactions?.size).map((entry) => entry.botConfigId);
+    }
+    activeProjectSessionIds() {
+      const ids = /* @__PURE__ */ new Set();
+      for (const entry of this.requests.values()) {
+        if (entry?.execution && entry.sessionId && ["queued", "dispatching", "accepted", "retry_wait", "withdrawing"].includes(entry.state))
+          ids.add(entry.sessionId);
+      }
+      return ids;
+    }
+    forgetProjectSession(sessionId) {
+      for (const [key, value] of this.projectConversations) if (value?.id === sessionId) this.projectConversations.delete(key);
+    }
+    quietInteraction(sessionId, requestId, started) {
+      if (typeof sessionId !== "string" || typeof requestId !== "string") return;
+      const entry = [...this.current.values()].map((id) => this.requests.get(id)).find((current) => current?.execution?.quiet && current.sendAttempted && current.sessionId === sessionId && ["dispatching", "accepted"].includes(current.state));
+      if (!entry) return;
+      if (!started) {
+        entry.interactions?.delete(requestId);
+        if (!entry.interactions?.size) entry.waitingNotified = false;
+        return;
+      }
+      entry.interactions ??= /* @__PURE__ */ new Set();
+      if (entry.interactions.has(requestId)) return;
+      entry.interactions.add(requestId);
+    }
+    async reportQuietIssue(entry, issue) {
+      if (!entry.execution?.quiet) return false;
+      try {
+        return await this.notifyQuietIssue(entry.botConfigId, issue);
+      } catch {
+        return false;
+      }
+    }
     async dispatchFailed(entry, error) {
       if (["cancelled", "superseded", "withdrawing"].includes(entry.state) || this.requests.get(entry.requestId) !== entry) return;
       const route = this.routes.get(entry.botConfigId);
@@ -362,6 +648,7 @@
       } finally {
         entry.finish();
       }
+      if (code !== "BINDING_CHANGED") void this.reportQuietIssue(entry, "dispatch");
     }
     async dispatch(entry) {
       await this.beforeDispatch(entry);
@@ -406,6 +693,7 @@
     async dispatchProject(entry) {
       if (!entry.execution.project || !entry.execution.route) fail("INVALID_PARAMS", "\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u9009\u62E9\u9879\u76EE\u3001\u6A21\u578B\u4E0E\u63A8\u7406\u6863\u4F4D\u3002");
       const caps = await this.tasks?.capabilities?.({});
+      if (entry.execution.quiet) return this.dispatchQuietProject(entry, caps);
       if (!caps?.messageContext) fail("UNSUPPORTED_CAPABILITY", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u9879\u76EE\u6D88\u606F\u4E0A\u4E0B\u6587\uFF0C\u8BF7\u66F4\u65B0\u540E\u91CD\u8BD5\u3002");
       const key = JSON.stringify([entry.botConfigId, entry.peerId, entry.execution]);
       const previous = this.projectConversations.get(key);
@@ -421,7 +709,10 @@
         target,
         requestKey: `wx-${entry.requestId}`,
         text: entry.text,
-        ...target.kind === "project" ? { route: entry.execution.route, ...entry.execution.permissionMode ? { permissionMode: entry.execution.permissionMode } : {} } : {},
+        ...target.kind === "project" ? {
+          route: entry.execution.route,
+          ...entry.execution.permissionMode ? { permissionMode: entry.execution.permissionMode } : {}
+        } : {},
         title: "\u5FAE\u4FE1 \xB7 " + entry.botConfigId,
         delivery: "queue",
         ...entry.attachments?.length ? { attachments: entry.attachments } : {}
@@ -443,6 +734,76 @@
       }
       return receipt;
     }
+    async dispatchQuietProject(entry, caps) {
+      if (!supportsQuiet(caps)) fail("QUIET_UNAVAILABLE", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u521B\u5EFA IM \u540E\u53F0\u4EFB\u52A1\uFF0C\u8BF7\u5173\u95ED\u9759\u9ED8\u8FD0\u884C\u3002");
+      if (entry.attachments?.length && !caps.messageAttachments?.kinds?.includes("image"))
+        fail("UNSUPPORTED_CAPABILITY", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u540E\u53F0\u4EFB\u52A1\u63A5\u6536\u56FE\u7247\u3002");
+      const execution = entry.execution, requestKey = `wx-${entry.requestId}`;
+      const key = JSON.stringify([entry.botConfigId, entry.peerId, execution, entry.permissionGrant]);
+      const assertCurrent = () => {
+        if (entry.state !== "dispatching") fail("BINDING_CHANGED", "\u8BF7\u6C42\u5DF2\u5931\u6548\u3002");
+      };
+      if (!entry.quietTask) {
+        const previous = this.projectConversations.get(key);
+        if (previous && this.now() - previous.at < execution.sessionHours * 36e5) {
+          try {
+            const task2 = await this.tasks.get({ taskId: previous.id });
+            if (task2?.status === "active" && task2.hidden === true && task2.revision === previous.revision) entry.quietTask = task2;
+          } catch (error) {
+            if (error.code !== "TASK_NOT_FOUND") throw error;
+          }
+        }
+        if (!entry.quietTask) {
+          entry.imProject ??= await quietProject(this.tasks, execution.project);
+          assertCurrent();
+          entry.quietTask = await this.tasks.create({
+            requestKey: `${requestKey}-task`,
+            title: entry.quietTitle,
+            hidden: true,
+            imProject: entry.imProject,
+            imOverride: {
+              route: execution.route,
+              permissionMode: execution.permissionMode,
+              ...entry.permissionGrant ? { permissionGrant: entry.permissionGrant } : {}
+            }
+          });
+        }
+      }
+      const task = entry.quietTask;
+      assertCurrent();
+      if (task?.hidden !== true || !task.taskId || !Number.isInteger(task.revision))
+        fail("TARGET_NOT_HIDDEN", "\u672A\u53D6\u5F97\u540E\u53F0\u4EFB\u52A1\uFF0C\u5FAE\u4FE1\u6D88\u606F\u5C1A\u672A\u6295\u9012\u3002");
+      if (!entry.sendAttempted) {
+        await this.onProjectSession(task.taskId);
+        const current = await this.tasks.get({ taskId: task.taskId });
+        assertCurrent();
+        if (current.hidden !== true) fail("TARGET_NOT_HIDDEN", "\u4EFB\u52A1\u5DF2\u663E\u793A\u5230\u4EFB\u52A1\u5217\u8868\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u91CD\u65B0\u53D1\u9001\u3002");
+        if (current.status !== "active" || current.revision !== task.revision)
+          fail("REVISION_CONFLICT", "\u4EFB\u52A1\u8BBE\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u91CD\u65B0\u53D1\u9001\u3002");
+      }
+      entry.sessionId = task.taskId;
+      entry.sendAttempted = true;
+      const run = await this.tasks.send({
+        taskId: task.taskId,
+        expectedRevision: task.revision,
+        requestKey,
+        text: entry.text,
+        ...entry.attachments?.length ? { attachments: entry.attachments } : {}
+      });
+      assertCurrent();
+      if (run?.taskId !== task.taskId || !run.runId) fail("DELIVERY_UNCERTAIN", "\u540E\u53F0\u4EFB\u52A1\u672A\u8FD4\u56DE\u53D7\u7406\u56DE\u6267\u3002");
+      entry.state = "accepted";
+      entry.runId = run.runId;
+      entry.requestKey = requestKey;
+      this.bindSession(entry.botConfigId, entry.companionId, task.taskId);
+      this.projectConversations.set(key, { id: task.taskId, revision: task.revision, at: this.now() });
+      entry.attachments = void 0;
+      entry.parts = void 0;
+      entry.monitorReceipt = true;
+      entry.receiptPoll = 0;
+      this.scheduleReceipt(entry);
+      return run;
+    }
     receiptActive(entry) {
       return entry.monitorReceipt && entry.state === "accepted" && this.requests.get(entry.requestId) === entry && this.current.get(entry.botConfigId) === entry.requestId;
     }
@@ -463,6 +824,7 @@
         await this.rejectInbound(entry.requestId, code);
       } catch {
       }
+      void this.reportQuietIssue(entry, "unreplied");
     }
     async pollReceipt(entry) {
       if (!this.receiptActive(entry)) return;
@@ -471,9 +833,23 @@
         return;
       }
       try {
+        if (entry.runId) {
+          const run = await this.tasks.getRun({ runId: entry.runId });
+          const code = Object.hasOwn(taskTerminal, run?.status) && taskTerminal[run.status];
+          if (run?.runId === entry.runId && run.taskId === entry.sessionId && code)
+            await this.closeUnreplied(entry, "settled", code);
+          else if (this.receiptActive(entry) && entry.interactions?.size && !entry.waitingNotified)
+            entry.waitingNotified = await this.reportQuietIssue(entry, "waiting");
+          this.scheduleReceipt(entry);
+          return;
+        }
         const receipt = await this.targets.get({ requestKey: entry.requestKey });
         if (!this.receiptActive(entry)) return;
-        if (receipt?.found === true && receipt.requestKey === entry.requestKey && receipt.taskId === entry.sessionId && matchesTarget(receipt, entry) && (!entry.executionId || receipt.executionId === entry.executionId) && receipt.settled === true) {
+        if (receipt?.found === true && receipt.requestKey === entry.requestKey && receipt.taskId === entry.sessionId && matchesTarget(receipt, entry) && (!entry.executionId || receipt.executionId === entry.executionId)) {
+          if (receipt.settled !== true) {
+            this.scheduleReceipt(entry);
+            return;
+          }
           let code = "ENDED_WITHOUT_REPLY";
           switch (receipt.result?.outcome) {
             case "completed":
@@ -565,6 +941,7 @@
         } else {
           entry.state = error.code === "IMAGE_UPLOAD_FAILED" ? "rejected" : "uncertain";
           entry.finish();
+          void this.reportQuietIssue(entry, error.code === "IMAGE_UPLOAD_FAILED" ? "unreplied" : "reply");
         }
         throw error;
       }
@@ -1052,24 +1429,34 @@
   }
 
   // src/main.mjs
+  var ARCHIVE_SWEEP_INTERVAL_MS = 30 * 60 * 1e3;
+  var ARCHIVE_POLL_INTERVAL_MS = 60 * 60 * 1e3;
   var inboundImages = new InboundImages();
   var channel = new BroadcastChannel("wechat-companion-control-v1");
   var config = { schemaVersion: 1, bots: [] };
   var controlTail = Promise.resolve();
+  var sessionTail = Promise.resolve();
   var startup;
   var booting = false;
   var restoreWanted = true;
   var recoveryError = null;
   var activeInstance = null;
   var memories = new BotMemory();
-  var projectSessions = [];
+  var projectSessions = new ProjectSessionStore();
   var configLoad;
+  var legacyProjectSessions = [];
+  var sessionStoreError = null;
+  var lastArchiveSweepAt = 0;
+  var archiveSweepInFlight = null;
+  var quietGrants = /* @__PURE__ */ new Map();
   var legacyMemories = {};
   var memoryErrors = {};
   var startupError = null;
   var pendingConfiguration = false;
   var uiCalls = /* @__PURE__ */ new Map();
   var memoryCalls = /* @__PURE__ */ new Map();
+  var quietNoticeRetries = /* @__PURE__ */ new Map();
+  var quietNoticeTimer;
   async function node(method, params = {}, msg) {
     const response = await cindy.node.request({
       method,
@@ -1084,17 +1471,52 @@
     targets: cindy.targets,
     tasks: cindy.tasks,
     readImages: readGrantedImages,
+    quietGrant: (id, execution) => {
+      const record = quietGrants.get(id);
+      return record?.project === execution.project && record.permissionMode === execution.permissionMode ? record.grant : void 0;
+    },
+    notifyQuietIssue: async (id, issue) => {
+      const name = config.bots.find((bot) => bot.id === id)?.name ?? "\u5FAE\u4FE1 Bot";
+      const messages = {
+        dispatch: "\u5FAE\u4FE1\u6D88\u606F\u8F6C\u4EA4\u5931\u8D25\uFF0C\u8BF7\u6253\u5F00\u5FAE\u4FE1\u4F19\u4F34\u8BBE\u7F6E\u67E5\u770B\u72B6\u6001\u3002",
+        waiting: "\u5FAE\u4FE1\u6D88\u606F\u7B49\u5F85\u786E\u8BA4\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u4F19\u4F34\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u4E2D\u5904\u7406\u3002",
+        unreplied: "\u5FAE\u4FE1\u6D88\u606F\u672A\u6536\u5230\u56DE\u590D\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u4F19\u4F34\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u4E2D\u68C0\u67E5\u3002",
+        reply: "\u5FAE\u4FE1\u56DE\u4F20\u7ED3\u679C\u672A\u786E\u8BA4\uFF0C\u8BF7\u5148\u68C0\u67E5\u5FAE\u4FE1\u4E2D\u7684\u56DE\u590D\u3002"
+      };
+      const text = `${name} \xB7 ${messages[issue]}`;
+      if (quietNoticeTimer !== void 0) {
+        if (issue !== "waiting") quietNoticeRetries.set(id, text);
+        return false;
+      }
+      const result = await cindy.send({ type: "notify", tone: "warning", text });
+      if (result?.ok === true) return true;
+      if (issue === "waiting" || !result?.message?.startsWith("\u63D0\u793A\u8FC7\u4E8E\u9891\u7E41")) return false;
+      quietNoticeRetries.set(id, text);
+      if (quietNoticeTimer === void 0) quietNoticeTimer = globalThis.setTimeout(() => {
+        const batch = [...quietNoticeRetries.values()];
+        quietNoticeRetries.clear();
+        quietNoticeTimer = void 0;
+        const retryText = batch.length === 1 ? batch[0] : `${batch.length} \u4E2A\u5FAE\u4FE1 Bot \u6709\u5F02\u5E38\uFF0C\u8BF7\u67E5\u770B\u5FAE\u4FE1\u4F19\u4F34\u8BBE\u7F6E\u6216\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u3002`;
+        void cindy.send({ type: "notify", tone: "warning", text: retryText }).catch(() => {
+        });
+      }, 5100);
+      return false;
+    },
     onProjectSession: (sessionId) => {
-      const pending = controlTail.then(async () => {
-        if (!projectSessions.includes(sessionId)) projectSessions.push(sessionId);
-        await writeConfig(config);
+      const pending = sessionTail.then(async () => {
+        if (sessionStoreError) fail("SESSION_STORE_FAILED", sessionStoreError);
+        projectSessions.touch(sessionId);
+        await projectSessions.persist((request) => cindy.fs(request));
       });
-      controlTail = pending.catch(() => {
+      sessionTail = pending.catch(() => {
+      });
+      void pending.then(() => scheduleArchiveSweep(), () => {
       });
       return pending;
     },
     beforeDispatch: (entry) => {
       if (entry.execution) {
+        if (sessionStoreError) fail("SESSION_STORE_FAILED", sessionStoreError);
         if (memoryErrors[entry.botConfigId]) fail("MEMORY_READ_FAILED", "\u6B64 Bot \u7684\u8BB0\u5FC6\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u68C0\u67E5\u6216\u6E05\u7A7A\u540E\u91CD\u53D1\u3002");
         const memory = memories.get(entry.botConfigId);
         entry.memory ??= memory.text;
@@ -1115,14 +1537,54 @@
       if (router.current.has(bot.id)) fail("GUIDE_BUSY", "\u8BF7\u7B49\u5F53\u524D\u5FAE\u4FE1\u8BF7\u6C42\u7ED3\u675F\uFF0C\u518D\u53D1\u9001\u4F19\u4F34\u8BF4\u660E\u3002");
     }
   });
-  async function writeConfig(next) {
-    const response = await fetch("/kv", { method: "PUT", body: JSON.stringify({ ...next, botMemories: legacyMemories, projectSessions, bindingGuides: guides.serialize(next) }) });
+  async function writeConfig(next, grants = quietGrants) {
+    const response = await fetch("/kv", { method: "PUT", body: JSON.stringify({
+      ...next,
+      botMemories: legacyMemories,
+      ...legacyProjectSessions.length ? { projectSessions: legacyProjectSessions } : {},
+      quietGrants: Object.fromEntries([...grants].filter(([id]) => next.bots.some((bot) => bot.id === id && bot.quiet))),
+      bindingGuides: guides.serialize(next)
+    }) });
     if (!response.ok) fail("CONFIG_SAVE_FAILED", "\u914D\u7F6E\u6216\u4F19\u4F34\u8BF4\u660E\u56DE\u6267\u4FDD\u5B58\u5931\u8D25\uFF0C\u8BF7\u5237\u65B0\u72B6\u6001\u3002");
+  }
+  function sweepArchive({ force = false } = {}) {
+    if (sessionStoreError || !projectSessions.records.size) return Promise.resolve({ archived: 0, skipped: true });
+    const now = Date.now();
+    if (!force && lastArchiveSweepAt > 0 && now - lastArchiveSweepAt < ARCHIVE_SWEEP_INTERVAL_MS)
+      return Promise.resolve({ archived: 0, skipped: true });
+    if (archiveSweepInFlight && !force) return archiveSweepInFlight;
+    const run = sessionTail.then(async () => {
+      if (sessionStoreError) return { archived: 0, skipped: true };
+      const result = await archiveExpiredProjectSessions({
+        store: projectSessions,
+        tasks: cindy.tasks,
+        send: typeof cindy.tasks?.get === "function" && typeof cindy.send === "function" ? (req) => cindy.send(req) : void 0,
+        fs: (request) => cindy.fs(request),
+        archiveDays: archiveDaysOf(config.execution),
+        getActiveIds: () => router.activeProjectSessionIds(),
+        onArchived: (id) => router.forgetProjectSession(id)
+      });
+      if (!result.skipped) lastArchiveSweepAt = Date.now();
+      return result;
+    }).catch(() => ({ archived: 0, skipped: true }));
+    sessionTail = run.catch(() => {
+    });
+    archiveSweepInFlight = run.finally(() => {
+      if (archiveSweepInFlight === run) archiveSweepInFlight = null;
+    });
+    return archiveSweepInFlight;
+  }
+  function scheduleArchiveSweep(options) {
+    void sweepArchive(options).catch(() => {
+    });
   }
   async function targetsReady() {
     if (typeof cindy.targets?.capabilities !== "function") fail("UNSUPPORTED_CAPABILITY", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u6307\u5B9A\u4F19\u4F34\uFF0C\u8BF7\u66F4\u65B0\u5BBF\u4E3B\u3002");
     const caps = await cindy.targets.capabilities({});
     if (caps?.delegation?.execution !== true) fail("UNSUPPORTED_CAPABILITY", "\u4F19\u4F34\u59D4\u6D3E\u6267\u884C\u63A5\u53E3\u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5BBF\u4E3B\u7248\u672C\u4E0E\u6388\u6743\u3002");
+  }
+  async function quietSupported() {
+    return supportsQuiet(await cindy.tasks?.capabilities?.({}));
   }
   async function readConfig() {
     const response = await fetch("/kv");
@@ -1135,7 +1597,20 @@
     memories = new BotMemory(saved.botMemories);
     legacyMemories = { ...memories.records };
     memoryErrors = {};
-    projectSessions = saved.projectSessions ?? [];
+    legacyProjectSessions = Array.isArray(saved.projectSessions) ? [...new Set(saved.projectSessions.filter((id) => typeof id === "string" && id))] : [];
+    sessionStoreError = null;
+    quietGrants = new Map(Object.entries(saved.quietGrants ?? {}).filter(([, record]) => typeof record?.grant === "string"));
+    let migratedSessions = false;
+    try {
+      const loaded = await projectSessions.load((request) => cindy.fs(request), legacyProjectSessions);
+      if (loaded.hasLegacy) {
+        await projectSessions.persist((request) => cindy.fs(request));
+        legacyProjectSessions = [];
+        migratedSessions = true;
+      }
+    } catch (error) {
+      sessionStoreError = error?.message || "\u8BFB\u53D6\u6216\u8FC1\u79FB\u9879\u76EE\u4F1A\u8BDD\u8BB0\u5F55\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6587\u4EF6\u6743\u9650\u3002";
+    }
     for (const bot of config.bots) {
       try {
         await loadBotMemory((request) => cindy.fs(request), bot.id, memories);
@@ -1143,7 +1618,8 @@
         memoryErrors[bot.id] = "\u8BB0\u5FC6\u8BFB\u53D6\u5931\u8D25\uFF0C\u53EF\u6E05\u7A7A\u6B64 Bot \u7684\u8BB0\u5FC6\u540E\u91CD\u8BD5\u3002";
       }
     }
-    if (saved.botMemories && Object.keys(saved.botMemories).length) {
+    const hasLegacyMemories = !!(saved.botMemories && Object.keys(saved.botMemories).length);
+    if (hasLegacyMemories) {
       for (const id of Object.keys(legacyMemories)) if (!memoryErrors[id]) {
         try {
           await persistBotMemory((request) => cindy.fs(request), id, memories);
@@ -1152,8 +1628,8 @@
           memoryErrors[id] = "\u65E7\u8BB0\u5FC6\u8FC1\u79FB\u5931\u8D25\uFF0C\u539F\u5185\u5BB9\u4ECD\u4FDD\u7559\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u6743\u9650\u3002";
         }
       }
-      await writeConfig(config);
     }
+    if (hasLegacyMemories || migratedSessions) await writeConfig(config);
   }
   function loadConfig() {
     return configLoad ??= readConfig().catch((e) => {
@@ -1163,6 +1639,7 @@
   }
   async function boot() {
     await loadConfig();
+    scheduleArchiveSweep({ force: true });
     const configured = await node("configure", { bots: config.bots });
     await bindInstance(configured, true);
   }
@@ -1270,6 +1747,12 @@
     }
     if (!activeInstance && !booting && !startupError) void init().catch(() => {
     });
+    if (typeof globalThis.setInterval === "function") {
+      const archiveTimer = globalThis.setInterval(() => {
+        scheduleArchiveSweep();
+      }, ARCHIVE_POLL_INTERVAL_MS);
+      archiveTimer?.unref?.();
+    }
     let companions = [], capabilityError = null;
     try {
       companions = (await cindy.targets.list({ targetKind: "bot" })).targets;
@@ -1278,7 +1761,9 @@
     }
     const bindingGuides = [];
     for (const bot of config.bots) if (!botProjectMode(bot, config.execution)) bindingGuides.push(await guides.refresh(bot));
-    return { plugin: { id: "wechat-companion", name: "\u5FAE\u4FE1\u4F19\u4F34", version: "0.4.5" }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map((bot) => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), recoveryError, capabilityError, storageWarning: store.lastWarning };
+    const canRunQuietly = config.bots.length > 0 && await quietSupported().catch(() => false);
+    scheduleArchiveSweep();
+    return { plugin: { id: "wechat-companion", name: "\u5FAE\u4FE1\u4F19\u4F34", version: "0.4.8" }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map((bot) => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), canRunQuietly, quietWaiting: router.waitingQuietBots(), recoveryError, capabilityError, storageWarning: store.lastWarning };
   }
   async function command(action, args = {}, msg) {
     await loadConfig();
@@ -1289,6 +1774,12 @@
         restoreWanted = true;
         void init().catch(() => {
         });
+        if (typeof globalThis.setInterval === "function") {
+          const archiveTimer = globalThis.setInterval(() => {
+            scheduleArchiveSweep();
+          }, ARCHIVE_POLL_INTERVAL_MS);
+          archiveTimer?.unref?.();
+        }
         return snapshot();
       case "list_projects":
         return cindy.targets.list({ targetKind: "project" });
@@ -1325,15 +1816,35 @@
           ...previous,
           ...args.mode !== void 0 ? { mode: args.mode } : {},
           ...args.companionId !== void 0 ? { companionId: args.companionId } : {},
-          ...args.execution !== void 0 ? { execution: args.execution } : {}
+          ...args.execution !== void 0 ? { execution: args.execution } : {},
+          ...args.quiet !== void 0 ? { quiet: args.quiet } : {}
         };
         if (bot.mode === "project" && !bot.companionId) bot.companionId = `project-${bot.id}`;
         if (bot.mode === "companion" && (!bot.companionId || bot.companionId === `project-${bot.id}`)) fail("INVALID_CONFIG", "\u8BF7\u5148\u9009\u62E9\u4E00\u4F4D\u56DE\u7B54\u4F19\u4F34\u3002");
         const next = validateConfig({ ...config, bots: config.bots.map((item) => item.id === bot.id ? bot : item) });
+        if (args.quiet !== void 0 && !botProjectMode(bot, next.execution))
+          fail("INVALID_CONFIG", "\u4EC5\u9879\u76EE\u6A21\u5F0F\u652F\u6301\u9759\u9ED8\u8FD0\u884C\u3002");
         if (bot.mode === "companion") await cindy.targets.resolve({ target: { kind: "bot", id: bot.companionId } });
         const execution = botExecution(bot, next.execution);
-        if (execution) await cindy.targets.resolve({ target: { kind: "project", id: execution.project } });
-        await writeConfig(next);
+        if (execution && (args.quiet !== false || args.mode !== void 0 || args.execution !== void 0))
+          await cindy.targets.resolve({ target: { kind: "project", id: execution.project } });
+        const grants = new Map(quietGrants);
+        if (args.quiet !== void 0) grants.delete(bot.id);
+        if (args.quiet === true) {
+          if (!await quietSupported()) fail("QUIET_UNAVAILABLE", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u521B\u5EFA IM \u540E\u53F0\u4EFB\u52A1\u3002");
+          if (!execution) fail("INVALID_CONFIG", "\u8BF7\u5148\u4E3A\u6B64 Bot \u9009\u62E9\u9879\u76EE\u548C\u6A21\u578B\u3002");
+          const imProject = await quietProject(cindy.tasks, execution.project);
+          const result = await cindy.tasks.confirmImPermission({
+            imProject,
+            permissionMode: execution.permissionMode,
+            conversation: { label: bot.name, kind: "direct" },
+            ...msg?.mobilePageId ? { mobilePageId: msg.mobilePageId } : {}
+          });
+          if (result?.granted !== true) fail("CONFIRMATION_REQUIRED", "\u672A\u786E\u8BA4\u6743\u9650\uFF0C\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u672A\u66F4\u6539\u3002");
+          if (result.grant) grants.set(bot.id, { project: execution.project, permissionMode: execution.permissionMode, grant: result.grant });
+        }
+        await writeConfig(next, grants);
+        quietGrants = grants;
         config = next;
         router.setConfig(config);
         if (previous.companionId !== bot.companionId || previous.enabled !== next.bots.find((item) => item.id === bot.id).enabled) pendingConfiguration = true;
@@ -1353,6 +1864,7 @@
         config = next;
         router.setConfig(config);
         if (needsConfigure) pendingConfiguration = true;
+        if (args.archiveDays !== void 0) scheduleArchiveSweep({ force: true });
         return { config };
       }
       case "clear_memory": {
@@ -1373,9 +1885,10 @@
       case "read_wechat_memory":
       case "remember_wechat": {
         const sessionId = msg?.args?.session_context?.session_id;
-        const candidates = [...router.current.values()].map((id) => router.requests.get(id)).filter((entry2) => entry2?.execution && entry2.state === "accepted" && entry2.sessionId === sessionId);
+        const candidates = [...router.current.values()].map((id) => router.requests.get(id)).filter((entry2) => entry2?.execution && ["accepted", "dispatching"].includes(entry2.state) && entry2.sessionId === sessionId);
         if (!sessionId || candidates.length !== 1) fail("WRONG_COMPANION", "\u5F53\u524D\u4F1A\u8BDD\u6CA1\u6709\u552F\u4E00\u6709\u6548\u7684\u5FAE\u4FE1\u8BF7\u6C42\u3002");
         const entry = candidates[0];
+        if (entry.state === "dispatching") await entry.accepted;
         if (Date.now() - entry.createdAt > 30 * 6e4) fail("REQUEST_EXPIRED", "\u5F53\u524D\u5FAE\u4FE1\u8BF7\u6C42\u5DF2\u8FC7\u671F\u3002");
         if (msg?.callId) {
           const pinned = memoryCalls.get(msg.callId);
@@ -1485,6 +1998,10 @@
     channel.postMessage({ type: "ui-response", id: data.id, ...await uiCalls.get(data.id) });
   };
   cindy.onHostMessage(async (msg) => {
+    if (msg.type === "event" && ["did-approval-start", "did-approval-end", "did-user-input-start", "did-user-input-end"].includes(msg.name)) {
+      router.quietInteraction(msg.data?.sessionId, msg.data?.requestId, msg.name.endsWith("-start"));
+      return;
+    }
     if (msg.type === "event" && msg.name === "node-status") {
       if (msg.state === "crashed" || msg.state === "stopped") {
         restoreWanted = true;
@@ -1494,6 +2011,12 @@
       }
       if (msg.state === "starting" && restoreWanted && !booting) void init().catch(() => {
       });
+      if (typeof globalThis.setInterval === "function") {
+        const archiveTimer = globalThis.setInterval(() => {
+          scheduleArchiveSweep();
+        }, ARCHIVE_POLL_INTERVAL_MS);
+        archiveTimer?.unref?.();
+      }
       return;
     }
     if (msg.type === "event" && msg.name === "node-notification" && msg.params?.instanceId !== activeInstance) return;
@@ -1550,17 +2073,24 @@
     try {
       await loadConfig();
       let result;
-      if (projectSessions.includes(msg.args.session_context?.session_id) && !["reply_to_wechat", "remember_wechat", "read_wechat_memory"].includes(msg.tool))
-        fail("WRONG_COMPANION", "\u5FAE\u4FE1\u9879\u76EE\u4EFB\u52A1\u53EA\u80FD\u56DE\u4F20\u5F53\u524D\u8BF7\u6C42\u6216\u66F4\u65B0\u81EA\u8EAB\u8BB0\u5FC6\u3002");
+      const callerSessionId = msg.args.session_context?.session_id;
+      const checkProjectCaller = () => isProjectSession(callerSessionId, {
+        store: projectSessions,
+        tasks: cindy.tasks,
+        send: typeof cindy.tasks?.get === "function" && typeof cindy.send === "function" ? (req) => cindy.send(req) : void 0,
+        activeIds: router.activeProjectSessionIds(),
+        legacyIds: legacyProjectSessions
+      });
+      if (!["reply_to_wechat", "remember_wechat", "read_wechat_memory"].includes(msg.tool) && await checkProjectCaller())
+        fail("WRONG_COMPANION", msg.tool === "send_to_wechat" ? "\u5FAE\u4FE1\u9879\u76EE\u4EFB\u52A1\u53EA\u80FD\u56DE\u4F20\u5F53\u524D\u8BF7\u6C42\uFF0C\u4E0D\u80FD\u4E3B\u52A8\u53D1\u9001\u3002" : "\u5FAE\u4FE1\u9879\u76EE\u4EFB\u52A1\u53EA\u80FD\u56DE\u4F20\u5F53\u524D\u8BF7\u6C42\u6216\u66F4\u65B0\u81EA\u8EAB\u8BB0\u5FC6\u3002");
       if (msg.tool === "reply_to_wechat") {
         await init();
-        result = await router.reply(msg.args.request_id, msg.args.text, msg.args.session_context?.session_id, msg, msg.args.attachments);
+        result = await router.reply(msg.args.request_id, msg.args.text, callerSessionId, msg, msg.args.attachments);
       } else if (msg.tool === "send_to_wechat") {
         await init();
-        if (projectSessions.includes(msg.args.session_context?.session_id)) fail("WRONG_COMPANION", "\u5FAE\u4FE1\u9879\u76EE\u4EFB\u52A1\u53EA\u80FD\u56DE\u4F20\u5F53\u524D\u8BF7\u6C42\uFF0C\u4E0D\u80FD\u4E3B\u52A8\u53D1\u9001\u3002");
         result = await router.send(
           msg.args,
-          msg.args.session_context?.session_id,
+          callerSessionId,
           msg,
           (params, context) => node("send/prepare", params, context)
         );
@@ -1583,4 +2113,10 @@
   });
   void init().catch(() => {
   });
+  if (typeof globalThis.setInterval === "function") {
+    const archiveTimer = globalThis.setInterval(() => {
+      scheduleArchiveSweep();
+    }, ARCHIVE_POLL_INTERVAL_MS);
+    archiveTimer?.unref?.();
+  }
 })();
