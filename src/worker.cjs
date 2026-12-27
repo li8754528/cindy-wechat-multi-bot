@@ -7,6 +7,24 @@ const { imageBytes, MAX_IMAGE_BYTES } = require('./media.cjs');
 const MAX_PENDING_IMAGE_BYTES = 40 * 1024 * 1024;
 const IMAGE_CHUNK_CHARS = 192 * 1024;
 const VOICE_UNSUPPORTED_REPLY = '暂不支持语音，请使用微信语音转文字后发送。';
+const FAILURE_NOTICES = {
+  FAILED_WITHOUT_REPLY: '抱歉，本次模型处理失败，未能回复，请稍后重试。',
+  INTERRUPTED_WITHOUT_REPLY: '抱歉，本次模型处理被中断，未能回复，请稍后重试。',
+  REQUEST_EXPIRED: '抱歉，本次处理超时，未能回复，请稍后重新发送。',
+  ROUTE_UNAVAILABLE: '抱歉，当前所选模型暂时不可用，请稍后重试或提醒主人检查模型设置。',
+  INVALID_PARAMS: '抱歉，当前模型或项目设置未完成，暂时无法回复，请提醒主人检查设置。',
+  INVALID_REQUEST: '抱歉，当前模型配置无效，暂时无法回复，请提醒主人检查设置。',
+  DISPATCH_RETRY_EXHAUSTED: '抱歉，消息多次转交模型均失败，请稍后重试或提醒主人检查 Cindy 状态。',
+  DISPATCH_DELIVERY_UNCERTAIN: '抱歉，消息转交状态异常，请稍后重试或提醒主人检查 Cindy 状态。',
+  DISPATCH_FAILED: '抱歉，消息转交模型失败，请稍后重试或提醒主人检查 Cindy 状态。',
+  CONFIRMATION_REQUIRED: '抱歉，Cindy 项目权限需要主人重新确认，暂时无法回复。',
+  QUIET_PROJECT_UNAVAILABLE: '抱歉，Cindy 项目配置暂不可用，请提醒主人检查设置。',
+  QUIET_UNAVAILABLE: '抱歉，当前 Cindy 后台运行暂不可用，请提醒主人检查设置。',
+  MEMORY_READ_FAILED: '抱歉，读取助手记忆失败，请提醒主人检查插件设置。',
+  SESSION_STORE_FAILED: '抱歉，保存会话状态失败，请提醒主人检查插件设置。',
+  PERMISSION_DENIED: '抱歉，Cindy 插件权限受限，暂时无法回复，请提醒主人检查授权。',
+  UNSUPPORTED_CAPABILITY: '抱歉，当前 Cindy 版本暂不支持此功能，请提醒主人更新或检查设置。',
+};
 const pause = (ms, signal) => new Promise(resolve => {
   if (signal?.aborted) return resolve();
   const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
@@ -298,14 +316,28 @@ class BotManager {
     }
     return { ...event, ...(attachments.length ? { attachments } : {}) };
   }
+  async sendFailureNotice(entry, state, text) {
+    if (!text || !entry || entry.noticeAttempted || !state?.config.enabled || !state.client ||
+        state.generation !== entry.generation || state.abort?.signal.aborted) return;
+    // Send at most once for a failed request; never retry an uncertain notice or overwrite lastErrorCode.
+    entry.noticeAttempted = true;
+    const signal = state.abort?.signal ? AbortSignal.any([state.abort.signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000);
+    try {
+      await state.client.send({ peerId: entry.peerId, contextToken: entry.contextToken, clientId: randomUUID(), text }, signal);
+    } catch { /* Original failure code remains visible in plugin status. */ }
+  }
   reject(requestId, code) {
     const entry = this.requests.get(requestId); if (!entry) return { rejected: false };
     if (entry.state === 'rejected') return { rejected: false };
+    const wasPending = entry.state === 'pending';
     this.releaseImages(entry);
     this.clearStaged(entry);
     if (code === 'REQUEST_SUPERSEDED') { entry.state = 'superseded'; return { superseded: true }; }
     entry.state = 'rejected'; const state = this.bots.get(entry.botConfigId);
-    if (state) { state.stats.rejected++; state.lastErrorCode = /^[A-Z_]+$/.test(code ?? '') ? code : 'DISPATCH_FAILED'; }
+    const normalized = /^[A-Z_]+$/.test(code ?? '') ? code : 'DISPATCH_FAILED';
+    if (state) { state.stats.rejected++; state.lastErrorCode = normalized; }
+    if (wasPending && state && Object.hasOwn(FAILURE_NOTICES, normalized))
+      void this.sendFailureNotice(entry, state, FAILURE_NOTICES[normalized]);
     return { rejected: true };
   }
   async reply({ requestId, generation, text = '', images = [], useStagedImages = false }) {

@@ -244,14 +244,16 @@
     if (value.permissionMode && !["ask", "auto", "bypassPermissions"].includes(value.permissionMode)) fail("INVALID_CONFIG", "\u65E0\u6548\u6743\u9650\u3002");
     const r = value.route;
     if (r === void 0 || r === null) return { project: value.project.trim(), route: null, ...options };
-    if (!r || !["cc", "codex", "pi"].includes(r.agentKind) || typeof r.providerId !== "string" || typeof r.model !== "string" || !r.model || typeof r.effort !== "string" || ![true, false, "ultrafast"].includes(r.fastMode) || r.agentDeviceId)
-      fail("INVALID_CONFIG", "\u8BF7\u901A\u8FC7\u6A21\u578B\u9009\u62E9\u5668\u9009\u62E9\u672C\u673A\u6A21\u578B\u548C\u63A8\u7406\u6863\u4F4D\u3002");
+    const validText = (text, max) => typeof text === "string" && text.trim().length > 0 && text.length <= max;
+    if (!r || typeof r !== "object" || Array.isArray(r) || !["cc", "codex", "pi", "acp"].includes(r.agentKind) || !validText(r.providerId, 128) || r.agentKind === "acp" && (!r.providerId.startsWith("acp-plugin:") || r.fastMode !== false) || !validText(r.model, 256) || typeof r.effort !== "string" || r.effort.length > 32 || ![true, false, "ultrafast"].includes(r.fastMode) || r.modelGroup !== void 0 && !validText(r.modelGroup, 128) || r.agentDeviceId)
+      fail("INVALID_CONFIG", "\u8BF7\u901A\u8FC7\u6A21\u578B\u9009\u62E9\u5668\u9009\u62E9\u672C\u673A\u6A21\u578B\u3001\u63D2\u4EF6\u5F15\u64CE\u6216\u667A\u80FD\u8DEF\u7531\u3002");
     return { project: value.project, ...options, route: {
       agentKind: r.agentKind,
       providerId: r.providerId,
       model: r.model,
       effort: r.effort,
-      fastMode: r.fastMode
+      fastMode: r.fastMode,
+      ...r.modelGroup !== void 0 ? { modelGroup: r.modelGroup } : {}
     } };
   }
 
@@ -293,6 +295,10 @@
     "QUIET_UNAVAILABLE",
     "INVALID_PARAMS",
     "INVALID_INPUT",
+    "INVALID_REQUEST",
+    "ROUTE_UNAVAILABLE",
+    "TASK_NOT_FOUND",
+    "IDEMPOTENCY_CONFLICT",
     "BINDING_CHANGED",
     "STALE_CONNECTION",
     "REQUEST_EXPIRED",
@@ -322,6 +328,7 @@
       },
       onProjectSession = async () => {
       },
+      notifyIssue,
       notifyQuietIssue = async () => false,
       quietGrant = () => void 0,
       setTimer = (...args) => globalThis.setTimeout(...args),
@@ -335,6 +342,7 @@
       this.readImages = readImages;
       this.beforeDispatch = beforeDispatch;
       this.onProjectSession = onProjectSession;
+      this.notifyIssue = notifyIssue;
       this.notifyQuietIssue = notifyQuietIssue;
       this.quietGrant = quietGrant;
       this.setTimer = setTimer;
@@ -610,9 +618,25 @@
       if (entry.interactions.has(requestId)) return;
       entry.interactions.add(requestId);
     }
-    async reportQuietIssue(entry, issue) {
-      if (!entry.execution?.quiet) return false;
+    async revealQuietTask(entry) {
+      if (!entry.execution?.quiet || !entry.sessionId || typeof this.tasks?.setHidden !== "function") return false;
       try {
+        const caps = await this.tasks.capabilities?.({});
+        if (caps?.hiddenTasks !== true || !Array.isArray(caps.operations) || !caps.operations.includes("setHidden")) return false;
+        await this.tasks.setHidden({ taskId: entry.sessionId, hidden: false });
+        this.forgetProjectSession(entry.sessionId);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    async reportIssue(entry, issue, detail = {}) {
+      const quiet = entry.execution?.quiet === true;
+      if (issue === "waiting" && !quiet) return false;
+      try {
+        if (typeof this.notifyIssue === "function")
+          return await this.notifyIssue(entry.botConfigId, issue, { ...detail, quiet });
+        if (!quiet) return false;
         return await this.notifyQuietIssue(entry.botConfigId, issue);
       } catch {
         return false;
@@ -648,7 +672,7 @@
       } finally {
         entry.finish();
       }
-      if (code !== "BINDING_CHANGED") void this.reportQuietIssue(entry, "dispatch");
+      if (code !== "BINDING_CHANGED") await this.reportIssue(entry, "dispatch", { code });
     }
     async dispatch(entry) {
       await this.beforeDispatch(entry);
@@ -824,7 +848,8 @@
         await this.rejectInbound(entry.requestId, code);
       } catch {
       }
-      void this.reportQuietIssue(entry, "unreplied");
+      const revealed = await this.revealQuietTask(entry);
+      await this.reportIssue(entry, "unreplied", { code, revealed });
     }
     async pollReceipt(entry) {
       if (!this.receiptActive(entry)) return;
@@ -839,7 +864,7 @@
           if (run?.runId === entry.runId && run.taskId === entry.sessionId && code)
             await this.closeUnreplied(entry, "settled", code);
           else if (this.receiptActive(entry) && entry.interactions?.size && !entry.waitingNotified)
-            entry.waitingNotified = await this.reportQuietIssue(entry, "waiting");
+            entry.waitingNotified = await this.reportIssue(entry, "waiting");
           this.scheduleReceipt(entry);
           return;
         }
@@ -941,7 +966,7 @@
         } else {
           entry.state = error.code === "IMAGE_UPLOAD_FAILED" ? "rejected" : "uncertain";
           entry.finish();
-          void this.reportQuietIssue(entry, error.code === "IMAGE_UPLOAD_FAILED" ? "unreplied" : "reply");
+          void this.reportIssue(entry, error.code === "IMAGE_UPLOAD_FAILED" ? "unreplied" : "reply", { code: error.code });
         }
         throw error;
       }
@@ -1455,8 +1480,108 @@
   var pendingConfiguration = false;
   var uiCalls = /* @__PURE__ */ new Map();
   var memoryCalls = /* @__PURE__ */ new Map();
-  var quietNoticeRetries = /* @__PURE__ */ new Map();
-  var quietNoticeTimer;
+  var issueNoticeRetries = /* @__PURE__ */ new Map();
+  var issueNoticeTimer;
+  function wrapPipeApi(raw, requestType) {
+    if (!raw || typeof cindy.send !== "function") return raw;
+    return new Proxy({}, {
+      get(_target, prop) {
+        const fallback = raw[prop];
+        if (typeof prop !== "string" || typeof fallback !== "function") return fallback;
+        return async (params = {}) => {
+          const response = await cindy.send({ ...params, type: requestType, kind: prop });
+          if (response && typeof response === "object" && typeof response.ok === "boolean") {
+            if (response.ok) return response.data;
+            const error = new Error(response.error?.message || "Host request failed");
+            error.code = response.error?.code || "HOST_NOT_READY";
+            if (response.error?.retryable === true) error.retryable = true;
+            throw error;
+          }
+          return fallback.call(raw, params);
+        };
+      }
+    });
+  }
+  var hostTasks = wrapPipeApi(cindy.tasks, "tasks-request");
+  var hostTargets = wrapPipeApi(cindy.targets, "targets-request");
+  function issueNoticeContent(name, issue, detail = {}) {
+    const code = detail.code;
+    const location = detail.revealed ? "\uFF0C\u5DF2\u663E\u793A\u5230\u4EFB\u52A1\u5217\u8868\u3002" : detail.quiet ? "\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u4F19\u4F34\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u4E2D\u68C0\u67E5\u3002" : "\uFF0C\u8BF7\u5728 Cindy \u4E2D\u67E5\u770B\u72B6\u6001\u3002";
+    if (issue === "waiting") {
+      return {
+        tone: "warning",
+        text: `${name} \xB7 \u5FAE\u4FE1\u6D88\u606F\u7B49\u5F85\u786E\u8BA4\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u4F19\u4F34\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u4E2D\u5904\u7406\u3002`,
+        summary: `${name}\uFF1A\u7B49\u5F85\u786E\u8BA4`
+      };
+    }
+    if (issue === "reply") {
+      return {
+        tone: "error",
+        text: `${name} \xB7 \u5FAE\u4FE1\u56DE\u4F20\u7ED3\u679C\u672A\u786E\u8BA4\uFF0C\u8BF7\u5148\u68C0\u67E5\u5FAE\u4FE1\u4E2D\u7684\u56DE\u590D\u3002`,
+        summary: `${name}\uFF1A\u5FAE\u4FE1\u56DE\u4F20\u672A\u786E\u8BA4`
+      };
+    }
+    if (issue === "dispatch") {
+      if (code === "ROUTE_UNAVAILABLE")
+        return {
+          tone: "error",
+          text: `${name} \xB7 \u6240\u9009\u6A21\u578B\u6216\u5F15\u64CE\u4E0D\u53EF\u7528\uFF0C\u8BF7\u6253\u5F00\u5FAE\u4FE1\u4F19\u4F34\u91CD\u65B0\u9009\u62E9\u6A21\u578B\u3002`,
+          summary: `${name}\uFF1A\u6A21\u578B\u4E0D\u53EF\u7528`
+        };
+      if (code === "CONFIRMATION_REQUIRED")
+        return {
+          tone: "warning",
+          text: `${name} \xB7 \u9879\u76EE\u6743\u9650\u9700\u91CD\u65B0\u786E\u8BA4\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u4F19\u4F34\u91CD\u5F00\u9759\u9ED8\u8FD0\u884C\u3002`,
+          summary: `${name}\uFF1A\u6743\u9650\u9700\u91CD\u65B0\u786E\u8BA4`
+        };
+      if (code === "QUIET_PROJECT_UNAVAILABLE")
+        return {
+          tone: "error",
+          text: `${name} \xB7 \u9879\u76EE\u672A\u51FA\u73B0\u5728 IM \u9879\u76EE\u5217\u8868\uFF0C\u8BF7\u68C0\u67E5\u9879\u76EE\u8BBE\u7F6E\u3002`,
+          summary: `${name}\uFF1A\u9879\u76EE\u6682\u4E0D\u53EF\u7528`
+        };
+      if (code === "MEMORY_READ_FAILED")
+        return {
+          tone: "error",
+          text: `${name} \xB7 Bot \u8BB0\u5FC6\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u4F19\u4F34\u68C0\u67E5\u6216\u6E05\u7A7A\u8BB0\u5FC6\u3002`,
+          summary: `${name}\uFF1A\u8BB0\u5FC6\u8BFB\u53D6\u5931\u8D25`
+        };
+      return {
+        tone: "error",
+        text: `${name} \xB7 \u5FAE\u4FE1\u6D88\u606F\u8F6C\u4EA4\u6A21\u578B\u5931\u8D25\uFF0C\u8BF7\u6253\u5F00\u5FAE\u4FE1\u4F19\u4F34\u8BBE\u7F6E\u67E5\u770B\u72B6\u6001\u3002`,
+        summary: `${name}\uFF1A\u6D88\u606F\u8F6C\u4EA4\u5931\u8D25`
+      };
+    }
+    if (code === "FAILED_WITHOUT_REPLY")
+      return {
+        tone: "error",
+        text: `${name} \xB7 \u6A21\u578B\u6267\u884C\u5931\u8D25\uFF0C\u672A\u56DE\u590D\u5FAE\u4FE1${location}`,
+        summary: `${name}\uFF1A\u6A21\u578B\u6267\u884C\u5931\u8D25`
+      };
+    if (code === "INTERRUPTED_WITHOUT_REPLY")
+      return {
+        tone: "error",
+        text: `${name} \xB7 \u6A21\u578B\u5904\u7406\u88AB\u4E2D\u65AD\uFF0C\u672A\u56DE\u590D\u5FAE\u4FE1${location}`,
+        summary: `${name}\uFF1A\u6A21\u578B\u5904\u7406\u88AB\u4E2D\u65AD`
+      };
+    if (code === "REQUEST_EXPIRED")
+      return {
+        tone: "error",
+        text: `${name} \xB7 \u5FAE\u4FE1\u8BF7\u6C42\u5904\u7406\u8D85\u65F6\u672A\u56DE\u590D${location}`,
+        summary: `${name}\uFF1A\u5904\u7406\u8D85\u65F6\u672A\u56DE\u590D`
+      };
+    if (code === "CANCELLED_WITHOUT_REPLY")
+      return {
+        tone: "warning",
+        text: `${name} \xB7 \u5904\u7406\u5DF2\u53D6\u6D88\uFF0C\u672A\u56DE\u590D\u5FAE\u4FE1${location}`,
+        summary: `${name}\uFF1A\u5904\u7406\u5DF2\u53D6\u6D88`
+      };
+    return {
+      tone: "warning",
+      text: `${name} \xB7 \u5FAE\u4FE1\u6D88\u606F\u672A\u6536\u5230\u56DE\u590D${location}`,
+      summary: `${name}\uFF1A\u672A\u6536\u5230\u56DE\u590D`
+    };
+  }
   async function node(method, params = {}, msg) {
     const response = await cindy.node.request({
       method,
@@ -1468,36 +1593,36 @@
     return unwrapNode(response);
   }
   var router = new ReplyRouter({
-    targets: cindy.targets,
-    tasks: cindy.tasks,
+    targets: hostTargets,
+    tasks: hostTasks,
     readImages: readGrantedImages,
     quietGrant: (id, execution) => {
       const record = quietGrants.get(id);
       return record?.project === execution.project && record.permissionMode === execution.permissionMode ? record.grant : void 0;
     },
-    notifyQuietIssue: async (id, issue) => {
+    notifyIssue: async (id, issue, detail) => {
       const name = config.bots.find((bot) => bot.id === id)?.name ?? "\u5FAE\u4FE1 Bot";
-      const messages = {
-        dispatch: "\u5FAE\u4FE1\u6D88\u606F\u8F6C\u4EA4\u5931\u8D25\uFF0C\u8BF7\u6253\u5F00\u5FAE\u4FE1\u4F19\u4F34\u8BBE\u7F6E\u67E5\u770B\u72B6\u6001\u3002",
-        waiting: "\u5FAE\u4FE1\u6D88\u606F\u7B49\u5F85\u786E\u8BA4\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u4F19\u4F34\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u4E2D\u5904\u7406\u3002",
-        unreplied: "\u5FAE\u4FE1\u6D88\u606F\u672A\u6536\u5230\u56DE\u590D\uFF0C\u8BF7\u5728\u5FAE\u4FE1\u4F19\u4F34\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u4E2D\u68C0\u67E5\u3002",
-        reply: "\u5FAE\u4FE1\u56DE\u4F20\u7ED3\u679C\u672A\u786E\u8BA4\uFF0C\u8BF7\u5148\u68C0\u67E5\u5FAE\u4FE1\u4E2D\u7684\u56DE\u590D\u3002"
-      };
-      const text = `${name} \xB7 ${messages[issue]}`;
-      if (quietNoticeTimer !== void 0) {
-        if (issue !== "waiting") quietNoticeRetries.set(id, text);
+      const { tone, text, summary } = issueNoticeContent(name, issue, detail);
+      if (typeof cindy.send === "function")
+        void cindy.send({ type: "badge", unread: true, summary: summary.slice(0, 80) }).catch(() => {
+        });
+      if (issueNoticeTimer !== void 0) {
+        if (issue !== "waiting") issueNoticeRetries.set(id, { tone, text });
         return false;
       }
-      const result = await cindy.send({ type: "notify", tone: "warning", text });
+      const result = await cindy.send({ type: "notify", tone, text });
       if (result?.ok === true) return true;
-      if (issue === "waiting" || !result?.message?.startsWith("\u63D0\u793A\u8FC7\u4E8E\u9891\u7E41")) return false;
-      quietNoticeRetries.set(id, text);
-      if (quietNoticeTimer === void 0) quietNoticeTimer = globalThis.setTimeout(() => {
-        const batch = [...quietNoticeRetries.values()];
-        quietNoticeRetries.clear();
-        quietNoticeTimer = void 0;
-        const retryText = batch.length === 1 ? batch[0] : `${batch.length} \u4E2A\u5FAE\u4FE1 Bot \u6709\u5F02\u5E38\uFF0C\u8BF7\u67E5\u770B\u5FAE\u4FE1\u4F19\u4F34\u8BBE\u7F6E\u6216\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u3002`;
-        void cindy.send({ type: "notify", tone: "warning", text: retryText }).catch(() => {
+      const rateLimited = typeof result?.message === "string" && /频繁|rate/i.test(result.message);
+      if (issue === "waiting" || !rateLimited) return false;
+      issueNoticeRetries.set(id, { tone, text });
+      if (issueNoticeTimer === void 0) issueNoticeTimer = globalThis.setTimeout(() => {
+        const batch = [...issueNoticeRetries.values()];
+        issueNoticeRetries.clear();
+        issueNoticeTimer = void 0;
+        if (!batch.length) return;
+        const retryTone = batch.some((item) => item.tone === "error") ? "error" : "warning";
+        const retryText = batch.length === 1 ? batch[0].text : `${batch.length} \u4E2A\u5FAE\u4FE1 Bot \u5904\u7406\u5931\u8D25\u6216\u5F02\u5E38\uFF0C\u8BF7\u6253\u5F00\u5FAE\u4FE1\u4F19\u4F34\u67E5\u770B\u3002`;
+        void cindy.send({ type: "notify", tone: retryTone, text: retryText }).catch(() => {
         });
       }, 5100);
       return false;
@@ -1530,7 +1655,7 @@
   });
   var store = new StateStore({ fs: (request) => cindy.fs(request), node });
   var guides = new BindingGuides({
-    targets: cindy.targets,
+    targets: hostTargets,
     persist: () => writeConfig(config),
     bindSession: (...args) => router.bindSession(...args),
     assertIdle: (bot) => {
@@ -1557,7 +1682,7 @@
       if (sessionStoreError) return { archived: 0, skipped: true };
       const result = await archiveExpiredProjectSessions({
         store: projectSessions,
-        tasks: cindy.tasks,
+        tasks: hostTasks,
         send: typeof cindy.tasks?.get === "function" && typeof cindy.send === "function" ? (req) => cindy.send(req) : void 0,
         fs: (request) => cindy.fs(request),
         archiveDays: archiveDaysOf(config.execution),
@@ -1579,12 +1704,12 @@
     });
   }
   async function targetsReady() {
-    if (typeof cindy.targets?.capabilities !== "function") fail("UNSUPPORTED_CAPABILITY", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u6307\u5B9A\u4F19\u4F34\uFF0C\u8BF7\u66F4\u65B0\u5BBF\u4E3B\u3002");
-    const caps = await cindy.targets.capabilities({});
+    if (typeof hostTargets?.capabilities !== "function") fail("UNSUPPORTED_CAPABILITY", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u6307\u5B9A\u4F19\u4F34\uFF0C\u8BF7\u66F4\u65B0\u5BBF\u4E3B\u3002");
+    const caps = await hostTargets.capabilities({});
     if (caps?.delegation?.execution !== true) fail("UNSUPPORTED_CAPABILITY", "\u4F19\u4F34\u59D4\u6D3E\u6267\u884C\u63A5\u53E3\u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5BBF\u4E3B\u7248\u672C\u4E0E\u6388\u6743\u3002");
   }
   async function quietSupported() {
-    return supportsQuiet(await cindy.tasks?.capabilities?.({}));
+    return supportsQuiet(await hostTasks?.capabilities?.({}));
   }
   async function readConfig() {
     const response = await fetch("/kv");
@@ -1686,10 +1811,10 @@
     next = validateConfig(next);
     for (const bot of next.bots.filter((bot2) => bot2.enabled)) {
       const execution = botExecution(bot, next.execution);
-      if (execution) await cindy.targets.resolve({ target: { kind: "project", id: execution.project } });
+      if (execution) await hostTargets.resolve({ target: { kind: "project", id: execution.project } });
       else if (!botProjectMode(bot, next.execution)) {
         await targetsReady();
-        await cindy.targets.resolve({ target: { kind: "bot", id: bot.companionId } });
+        await hostTargets.resolve({ target: { kind: "bot", id: bot.companionId } });
       }
     }
     await writeConfig(next);
@@ -1747,15 +1872,9 @@
     }
     if (!activeInstance && !booting && !startupError) void init().catch(() => {
     });
-    if (typeof globalThis.setInterval === "function") {
-      const archiveTimer = globalThis.setInterval(() => {
-        scheduleArchiveSweep();
-      }, ARCHIVE_POLL_INTERVAL_MS);
-      archiveTimer?.unref?.();
-    }
     let companions = [], capabilityError = null;
     try {
-      companions = (await cindy.targets.list({ targetKind: "bot" })).targets;
+      companions = (await hostTargets.list({ targetKind: "bot" })).targets;
     } catch (err) {
       capabilityError = { code: err.code ?? "TARGET_UNAVAILABLE", message: "\u4F19\u4F34\u5217\u8868\u4E0D\u53EF\u7528\uFF0C\u4ECD\u53EF\u505C\u7528\u6216\u5220\u9664\u5DF2\u6709\u7ED1\u5B9A\u3002" };
     }
@@ -1763,7 +1882,7 @@
     for (const bot of config.bots) if (!botProjectMode(bot, config.execution)) bindingGuides.push(await guides.refresh(bot));
     const canRunQuietly = config.bots.length > 0 && await quietSupported().catch(() => false);
     scheduleArchiveSweep();
-    return { plugin: { id: "wechat-companion", name: "\u5FAE\u4FE1\u4F19\u4F34", version: "0.4.8" }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map((bot) => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), canRunQuietly, quietWaiting: router.waitingQuietBots(), recoveryError, capabilityError, storageWarning: store.lastWarning };
+    return { plugin: { id: "wechat-companion", name: "\u5FAE\u4FE1\u4F19\u4F34", version: "0.4.9" }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map((bot) => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), canRunQuietly, quietWaiting: router.waitingQuietBots(), recoveryError, capabilityError, storageWarning: store.lastWarning };
   }
   async function command(action, args = {}, msg) {
     await loadConfig();
@@ -1774,20 +1893,14 @@
         restoreWanted = true;
         void init().catch(() => {
         });
-        if (typeof globalThis.setInterval === "function") {
-          const archiveTimer = globalThis.setInterval(() => {
-            scheduleArchiveSweep();
-          }, ARCHIVE_POLL_INTERVAL_MS);
-          archiveTimer?.unref?.();
-        }
         return snapshot();
       case "list_projects":
-        return cindy.targets.list({ targetKind: "project" });
+        return hostTargets.list({ targetKind: "project" });
       case "pick_project": {
         if (typeof cindy.workspace !== "function") fail("UNSUPPORTED_CAPABILITY", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u9009\u62E9\u9879\u76EE\u76EE\u5F55\uFF0C\u8BF7\u66F4\u65B0\u540E\u91CD\u8BD5\u3002");
         const picked = await cindy.workspace({ kind: "ensure-session", mode: "pick", title: "\u5FAE\u4FE1\u4F19\u4F34\u9ED8\u8BA4\u9879\u76EE", focus: false, ...msg?.mobilePageId ? { mobilePageId: msg.mobilePageId } : {} });
         if (!picked.ok) return picked;
-        const listed = await cindy.targets.list({ targetKind: "task" });
+        const listed = await hostTargets.list({ targetKind: "task" });
         const project = listed.targets.find((target) => target.id === picked.sessionId)?.detail;
         if (!project) fail("TARGET_UNAVAILABLE", "\u76EE\u5F55\u5DF2\u9009\u62E9\uFF0C\u4F46\u9879\u76EE\u5C1A\u672A\u767B\u8BB0\u3002\u8BF7\u5728 Cindy \u6DFB\u52A0\u8BE5\u9879\u76EE\u540E\u5237\u65B0\u5217\u8868\u3002");
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -1824,17 +1937,17 @@
         const next = validateConfig({ ...config, bots: config.bots.map((item) => item.id === bot.id ? bot : item) });
         if (args.quiet !== void 0 && !botProjectMode(bot, next.execution))
           fail("INVALID_CONFIG", "\u4EC5\u9879\u76EE\u6A21\u5F0F\u652F\u6301\u9759\u9ED8\u8FD0\u884C\u3002");
-        if (bot.mode === "companion") await cindy.targets.resolve({ target: { kind: "bot", id: bot.companionId } });
+        if (bot.mode === "companion") await hostTargets.resolve({ target: { kind: "bot", id: bot.companionId } });
         const execution = botExecution(bot, next.execution);
         if (execution && (args.quiet !== false || args.mode !== void 0 || args.execution !== void 0))
-          await cindy.targets.resolve({ target: { kind: "project", id: execution.project } });
+          await hostTargets.resolve({ target: { kind: "project", id: execution.project } });
         const grants = new Map(quietGrants);
         if (args.quiet !== void 0) grants.delete(bot.id);
         if (args.quiet === true) {
           if (!await quietSupported()) fail("QUIET_UNAVAILABLE", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u521B\u5EFA IM \u540E\u53F0\u4EFB\u52A1\u3002");
           if (!execution) fail("INVALID_CONFIG", "\u8BF7\u5148\u4E3A\u6B64 Bot \u9009\u62E9\u9879\u76EE\u548C\u6A21\u578B\u3002");
-          const imProject = await quietProject(cindy.tasks, execution.project);
-          const result = await cindy.tasks.confirmImPermission({
+          const imProject = await quietProject(hostTasks, execution.project);
+          const result = await hostTasks.confirmImPermission({
             imProject,
             permissionMode: execution.permissionMode,
             conversation: { label: bot.name, kind: "direct" },
@@ -1852,7 +1965,7 @@
       }
       case "save_execution": {
         const next = validateConfig({ ...config, execution: { project: "", route: null, ...config.execution, ...args } });
-        if (next.execution.project) await cindy.targets.resolve({ target: { kind: "project", id: next.execution.project } });
+        if (next.execution.project) await hostTargets.resolve({ target: { kind: "project", id: next.execution.project } });
         let needsConfigure = false;
         if (executionReady(next.execution)) {
           for (const bot of next.bots) if (!bot.companionId && bot.mode !== "companion") {
@@ -2011,12 +2124,6 @@
       }
       if (msg.state === "starting" && restoreWanted && !booting) void init().catch(() => {
       });
-      if (typeof globalThis.setInterval === "function") {
-        const archiveTimer = globalThis.setInterval(() => {
-          scheduleArchiveSweep();
-        }, ARCHIVE_POLL_INTERVAL_MS);
-        archiveTimer?.unref?.();
-      }
       return;
     }
     if (msg.type === "event" && msg.name === "node-notification" && msg.params?.instanceId !== activeInstance) return;

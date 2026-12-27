@@ -5,8 +5,8 @@
   "name": "微信伙伴",
   "description": "一个插件管理多个微信 Bot，每个可在项目中回答或转接 Cindy 伙伴。项目 Bot 可单独选择模型和推理档位，并独立保存记忆。支持文字与图片收发，登录安全保存，重启自动恢复。",
   "whenToUse": "配置微信 Bot 与伙伴绑定、扫码登录、查看连接状态、回传当前微信消息答案，或按主人要求主动向已联系的微信用户发送文字与图片时使用。",
-  "version": "0.4.8",
-  "releaseNotes": "项目会话记录迁至插件私有目录，解除 64 KB 配置上限；新增 1–7 天（默认 3 天）自动归档旧项目与后台会话，并移入对应项目的已归档列表查看。",
+  "version": "0.4.9",
+  "releaseNotes": "1. 优化模型失败通知：支持向微信发送明确失败提示，静默任务失败时自动显示到任务列表并同时发送 Cindy 通知与未读角标，修复跨窗口丢失错误码导致模型不可用空等重试 13 分钟的问题。\n2. 项目模型选择支持 ACP 插件引擎（如 Antigravity/AGY）与智能路由，统一桌面按钮旁选模交互。",
   "entry": "main.js",
   "command": "微信伙伴",
   "showTaskPreferences": false,
@@ -26,6 +26,7 @@
   "sessionContext": true,
   "subscribe": { "topics": ["activity"] },
   "notify": true,
+  "badge": true,
   "workspace": true,
   "fs": true,
   "setup": {

@@ -14,6 +14,10 @@ const messageErrors = { VOICE_UNSUPPORTED: '暂不支持语音，请使用微信
   QUIET_PROJECT_UNAVAILABLE: '这个目录没有出现在 Cindy 的 IM 项目列表中，请检查项目设置后在微信重发。',
   CONFIRMATION_REQUIRED: '项目权限需要重新确认。请在此 Bot 上关闭并重新开启静默运行。',
   TARGET_NOT_HIDDEN: '静默任务已显示到任务列表。请在微信重新发送消息，开启新的后台任务。',
+  ROUTE_UNAVAILABLE: '最近微信请求：所选模型、插件引擎或智能路由当前不可用，请重新选择模型或检查供应商连接后重发',
+  INVALID_REQUEST: '最近微信请求：当前模型或任务参数无效，请重新选择模型后重发',
+  TASK_NOT_FOUND: '最近微信请求：原任务已不存在，请在微信重新发送消息',
+  IDEMPOTENCY_CONFLICT: '最近微信请求：请求标识冲突，请在微信重新发送消息',
   VOICE_TRANSCRIPT_MISSING: '暂不支持语音，请使用微信语音转文字后发送',
   TOO_MANY_IMAGES: '单条最多 4 张图片，请分开发送', MEDIA_INBOX_FULL: '等待处理的图片过多，请稍后重发',
   INVALID_IMAGE: '图片无效或解密失败，请重发 PNG/JPEG/WebP 图片', IMAGE_TOO_LARGE: '图片超过 5 MiB，请压缩后重发',
@@ -71,6 +75,18 @@ function element(tag, text = '', cls) {
   const item = document.createElement(tag); item.textContent = text; if (cls) item.className = cls; return item;
 }
 const botState = id => view.runtime.bots.find(item => item.id === id);
+function formatRouteSummary(route) {
+  if (!route?.model) return '待选择模型';
+  const tag = route.modelGroup ? '（智能路由）' : route.agentKind === 'acp' ? '（插件引擎）' : '';
+  return `${route.model}${tag} · ${route.effort || '默认推理'}`;
+}
+async function pickModelFromUI(anchorEl, botId, initial) {
+  if (typeof window.cindyUI?.pickModel === 'function' && typeof anchorEl?.getBoundingClientRect === 'function') {
+    const { x, y, width, height } = anchorEl.getBoundingClientRect();
+    return window.cindyUI.pickModel({ anchor: { x, y, width, height }, allowRemote: false, ...(initial ? { initial } : {}) });
+  }
+  return request('pick_model', botId ? { id: botId } : {});
+}
 const selectedPartner = () => $('partners').querySelector('input:checked')?.value ?? '';
 function availablePartner(id) {
   return view.companions.some(c => c.id === id) && !view.config.bots.some(bot => bot.id !== editor?.id && bot.companionId === id);
@@ -98,7 +114,7 @@ function render() {
   $('session-hours').value = view.config.execution?.sessionHours ?? 2;
   $('archive-days').value = view.config.execution?.archiveDays ?? 3;
   $('permission-mode').value = view.config.execution?.permissionMode ?? 'bypassPermissions';
-  $('execution-summary').textContent = view.config.execution ? `项目：${view.config.execution.project || '待选择'} · ${view.config.execution.route?.model || '待选择模型'} · ${view.config.execution.route?.effort || '默认推理'}` : '尚未设置，已有 Bot 继续使用原伙伴。';
+  $('execution-summary').textContent = view.config.execution ? `项目：${view.config.execution.project || '待选择'} · ${formatRouteSummary(view.config.execution.route)}` : '尚未设置，已有 Bot 继续使用原伙伴。';
   const chatting = view.config.bots.filter(bot => bot.enabled && botState(bot.id)?.status === 'connected').length;
   $('fleet-summary').textContent = view.config.bots.length ? `共 ${view.config.bots.length} 个 Bot · ${chatting} 个聊天中` : '每个 Bot 对应一位伙伴，最多添加 32 个';
   $('empty-state').hidden = !!view.config.bots.length || !!editor;
@@ -154,13 +170,13 @@ function render() {
     box.append(element('label', '回答方式（选择即保存）'), destination);
     if (projectMode(bot)) {
       const route = bot.execution?.route || view.config.execution?.route;
-      box.append(element('p', `${bot.execution?.route ? '独立模型' : '继承默认模型'}：${route?.model || '待选择'} · ${route?.effort || '默认推理'}`, 'muted'));
+      box.append(element('p', `${bot.execution?.route ? '独立模型' : '继承默认模型'}：${formatRouteSummary(route)}`, 'muted'));
       const quietLabel = element('label', '', 'quiet-setting');
       const quietToggle = element('input');
       quietToggle.type = 'checkbox';
       quietToggle.checked = bot.quiet === true;
       const quietHint = element('p', view.canRunQuietly
-        ? '微信照常收回复，Cindy 不弹完成通知。可在插件详情的「后台任务」里查看。'
+        ? '微信照常收回复，正常完成不打扰；模型失败时会通知并显示到任务列表。'
         : '当前 Cindy 版本暂不支持静默运行。', 'muted');
       quietHint.id = `quiet-hint-${bot.id}`;
       quietToggle.setAttribute('aria-describedby', quietHint.id);
@@ -174,12 +190,15 @@ function render() {
       });
       quietLabel.append(quietToggle, document.createTextNode('静默运行'));
       box.append(quietLabel, quietHint);
-      add(actions, '选择此 Bot 的模型与推理档位', async () => {
-        const picked = await request('pick_model', { id: bot.id });
+      const modelButton = element('button', '选择此 Bot 的模型与推理档位');
+      modelButton.type = 'button';
+      modelButton.onclick = () => run(async () => {
+        const picked = await pickModelFromUI(modelButton, bot.id, route);
         if (!picked.ok) { if (picked.errorCode !== 'CANCELLED') throw new Error(picked.message || '选择模型失败。'); return; }
         const result = await request('save_bot_route', { id: bot.id, mode: 'project', execution: { project: bot.execution?.project || '', route: picked.route } });
         view.config = result.config; render(); notice('此 Bot 的模型与推理档位已保存，其他 Bot 不变。');
       });
+      actions.append(modelButton);
       if (bot.execution?.route) add(actions, '恢复默认模型', async () => {
         const result = await request('save_bot_route', { id: bot.id, execution: { project: bot.execution?.project || '', route: null } }); view.config = result.config; render();
       });
@@ -334,10 +353,7 @@ $('pick-project').onclick = () => run(async () => {
   else if (result.errorCode !== 'CANCELLED') throw new Error(result.message || '目录选择失败，请稍后重试。');
 });
 $('pick-model').onclick = () => run(async () => {
-  const { x, y, width, height } = $('pick-model').getBoundingClientRect();
-  const result = typeof window.cindyUI?.pickModel === 'function'
-    ? await window.cindyUI.pickModel({ anchor: { x, y, width, height }, allowRemote: false, ...(view.config.execution?.route ? { initial: view.config.execution.route } : {}) })
-    : await request('pick_model');
+  const result = await pickModelFromUI($('pick-model'), null, view.config.execution?.route);
   if (result.ok) { const saved = await request('save_execution', { route: result.route }); view.config = saved.config; render(); notice('模型和推理档位已保存。'); }
   else if (result.errorCode !== 'CANCELLED') throw new Error(result.message || '模型选择失败，请重试。');
 });

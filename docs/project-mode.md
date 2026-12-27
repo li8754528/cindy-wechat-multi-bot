@@ -1,3 +1,9 @@
+# 0.4.9 模型失败通知与 ACP 插件引擎支持
+
+- 支持在默认项目与单 Bot 覆盖中选择 Cindy 统一模型选择器中的 ACP 插件引擎（如 Antigravity/AGY，`agentKind: "acp"`, `providerId: "acp-plugin:..."`, `fastMode: false`）及智能路由（保留 `modelGroup`）。
+- 通过公共 `tasks-request` / `targets-request` 管道保留宿主错误码（避免 Electron `contextBridge` 剥离 `error.code`），对 `ROUTE_UNAVAILABLE` / `INVALID_REQUEST` 等不可重试错误立即失败，不再空等 13 分钟重试。
+- 模型派发失败、执行失败、中断或超时时：无论是否开启静默运行，均发送 Cindy 通知与持久未读角标（`badge`），并向原微信联系人至多发送一次简短失败提示（不含任何桌面正文或内部信息，不计入有效回复数，不覆盖状态错误码）；静默后台任务失败未回传时自动调用 `setHidden({ hidden: false })` 显示到任务列表，方便桌面与手机端直接排查，下一条消息自动开启新的静默任务。
+
 # 0.4.3 自动定位与纯消息
 
 项目投递不再附带 context，微信原文保持不变。reply_to_wechat 与 remember_wechat 可省略 request_id；新增 read_wechat_memory，按宿主会话及当前有效请求定位 Bot。每轮先读取、必要时合并保存摘要，最后回传。已有 AGENTS.md 应采用 wechatBot-AGENTS.md 模板；本文下方为历史版本说明。

@@ -206,7 +206,7 @@ function makeHost(shared) {
   if (!shared.legacyGuides && !shared.config.bindingGuides) shared.config.bindingGuides = shared.config.bots.filter(bot => bot.companionId).map(bot =>
     ({ botId: bot.id, companionId: bot.companionId, key: `wx-guide-fixture-${bot.id}`, state: 'ready', sessionId: 'session-a' }));
   const cancelledKeys = new Set(), failedKeys = new Set(), activeCalls = new Set();
-  const handlers = [], results = [], dispatches = [], guideDispatches = [], deliveries = [], notifications = [], timers = [], receiptQueries = [], channels = [], nodeRequests = [], toasts = []; let qrCalls = 0, sequence = 0;
+  const handlers = [], results = [], dispatches = [], guideDispatches = [], deliveries = [], notifications = [], timers = [], receiptQueries = [], channels = [], nodeRequests = [], toasts = [], badges = []; let qrCalls = 0, sequence = 0;
   const manager = new BotManager({ clientFactory: opts => ({
     begin: async () => { qrCalls++; return { qrcode: `test-${sequence++}`, qrcode_img_content: 'https://ilinkai.weixin.qq.com/scan' }; },
     pollQr: async () => ({ status: 'confirmed', bot_token: 'private-token-test', ilink_bot_id: 'wx-test', ilink_user_id: 'owner-test', baseurl: 'https://ilinkai.weixin.qq.com' }),
@@ -239,13 +239,17 @@ function makeHost(shared) {
     workspace: async options => { shared.workspaceOptions = options; return shared.workspaceResult ?? {ok:true,sessionId:'workspace-task'}; },
     onHostMessage: handler => handlers.push(handler), send: async msg => {
       if (msg.type === 'notify') { toasts.push(msg); return shared.notifyResults?.shift() ?? { ok: true }; }
+      if (msg.type === 'badge') { badges.push(msg); return { ok: true }; }
+      if (shared.pipeHandler && (msg.type === 'tasks-request' || msg.type === 'targets-request'))
+        return shared.pipeHandler(msg);
       results.push(msg); return {};
     },
-    tasks: { capabilities: async () => ({ createPermissionMode: true, messageContext: shared.messageContext ?? true, messageAttachments: { kinds: ['image'] },
+    tasks: Object.freeze({ capabilities: async () => ({ createPermissionMode: true, messageContext: shared.messageContext ?? true, messageAttachments: { kinds: ['image'] },
       hiddenTasks: shared.quietSupported === true, imProjects: shared.quietSupported === true, imProjectOverrides: shared.quietSupported === true,
       ...(shared.taskOperations ? { operations: shared.taskOperations } : {}) }),
       imProjects: async () => ({ projects: [{ id: 'C:/project', directory: 'C:/project' }] }),
       confirmImPermission: async request => { shared.imPermissionRequest = request; return shared.imPermissionResult ?? { granted: true }; },
+      ...(shared.taskApi ?? {}),
       ...(shared.hostTasks ? {
         get: async ({ taskId }) => {
           const item = shared.hostTasks.get(taskId);
@@ -264,9 +268,9 @@ function makeHost(shared) {
           if (!item) throw Object.assign(new Error('not found'), { code: 'TASK_NOT_FOUND' });
           item.hidden = hidden; return { ...item };
         },
-      } : {}) },
+      } : {}) }),
     companions: { reply: () => { throw new Error('Must not read companion replies'); }, history: () => { throw new Error('Must not read companion history'); } },
-    targets: { capabilities: async () => ({ delegation: { execution: true, receiptQuery: shared.receiptQuery ?? true, settled: shared.receiptQuery ?? true } }),
+    targets: Object.freeze({ capabilities: async () => ({ delegation: { execution: true, receiptQuery: shared.receiptQuery ?? true, settled: shared.receiptQuery ?? true } }),
       resolve: async ({ target }) => target, list: async ({targetKind}) => ({ targets: targetKind === 'task' ? [{id:'workspace-task',detail:'C:/picked-project'}] : [{ id: 'buddy-a', label: 'A' }] }),
       send: async req => { (req.requestKey.startsWith('wx-guide-') ? guideDispatches : dispatches).push(req);
         if (!req.requestKey.startsWith('wx-guide-') && shared.failDispatchCount > 0) { shared.failDispatchCount--; failedKeys.add(req.requestKey); throw Object.assign(new Error('host not ready'), { code: 'HOST_NOT_READY' }); }
@@ -280,7 +284,7 @@ function makeHost(shared) {
           target: { kind: 'bot', id: 'buddy-a' }, status: cancelledKeys.has(requestKey) ? 'cancelled' : 'pending', settled: cancelledKeys.has(requestKey) };
         return { found: true, requestKey, taskId: 'session-a', executionId: `execution-${requestKey}`,
         target: { kind: 'bot', id: 'buddy-a' }, status: 'accepted', settled: shared.settled === true,
-        result: Object.hasOwn(shared, 'terminalResult') ? shared.terminalResult : { outcome: 'completed', outputMessageId: 'desktop-output' } }; } },
+        result: Object.hasOwn(shared, 'terminalResult') ? shared.terminalResult : { outcome: 'completed', outputMessageId: 'desktop-output' } }; } }),
     fs: async req => {
       if (req.path === 'project-sessions-v1.json') {
         if (req.op === 'read') return shared.projectSessionsFile ? { ok: true, content: shared.projectSessionsFile } : { ok: false, errorCode: 'NOT_FOUND' };
@@ -342,7 +346,7 @@ function makeHost(shared) {
       if (this?.cindy !== cindy) throw new TypeError('Illegal invocation');
       const index = timers.indexOf(timer); if (index !== -1) timers.splice(index, 1);
     } });
-  return { manager, dispatches, guideDispatches, deliveries, receiptQueries, timers, nodeRequests, toasts,
+  return { manager, dispatches, guideDispatches, deliveries, receiptQueries, timers, nodeRequests, toasts, badges,
     tickReceipt: async () => { const timer = timers.shift(); assert.ok(timer); await timer.callback(); },
     hostMessage: async msg => { for (const handler of handlers) await handler(msg); },
     drainEvents: async () => { await Promise.all(notifications.splice(0)); }, event: async (method, params) => { for (const handler of handlers) await handler({ type: 'event', name: 'node-notification', method, params }); },
@@ -694,7 +698,17 @@ test('terminal request errors pass through Node status to Bot cards without pres
       host.manager.notifyInbound(await host.manager.prepareInbound(event)); await host.drainEvents(); await host.tickReceipt();
       const snapshot = (await host.ui('list_bindings')).result, bot = snapshot.runtime.bots[0];
       assert.equal(bot.lastErrorCode, code); assert.equal(bot.status, 'connected'); assert.equal(bot.connected, true);
-      assert.equal(bot.stats.rejected, 1); assert.equal(bot.stats.delivered, 0); assert.equal(host.deliveries.length, 0);
+      assert.equal(bot.stats.rejected, 1); assert.equal(bot.stats.delivered, 0);
+      const expectsWechatFailureNotice = ['FAILED_WITHOUT_REPLY', 'INTERRUPTED_WITHOUT_REPLY'].includes(code);
+      assert.equal(host.deliveries.length, expectsWechatFailureNotice ? 1 : 0);
+      if (expectsWechatFailureNotice) {
+        assert.equal(host.deliveries[0].peerId, 'wechat-peer');
+        assert.match(host.deliveries[0].text, /抱歉.*请稍后重试/);
+        assert.doesNotMatch(host.deliveries[0].text, /private-context|请求正文/);
+      }
+      assert.equal(host.toasts.length, 1);
+      assert.equal(host.badges.length, 1);
+      assert.equal(host.badges[0].unread, true);
       const card = renderSettings(snapshot);
       assert.equal(card.status, '聊天中'); assert.ok(card.error.startsWith('最近微信请求：'));
       assert.ok(card.error.includes(expected)); assert.ok(card.error.includes('未回传答案'));
@@ -809,4 +823,121 @@ test('packaged main migrates legacy KV projectSessions to fs, keeps /kv bounded,
   assert.equal((await host.ui('save_execution', { archiveDays: 1 })).ok, true);
   assert.equal(shared.config.execution.archiveDays, 1);
   assert.equal(Object.hasOwn(shared.config, 'projectSessions'), false);
+});
+
+test('packaged main saves, renders and dispatches ACP plugin engine (Antigravity) and smart modelGroup routes', async t => {
+  const acpRoute = { agentKind: 'acp', providerId: 'acp-plugin:_root__cindy-antigravity-acp:agy', model: 'gemini-4-neon', effort: 'high', fastMode: false };
+  const smartRoute = { ...acpRoute, modelGroup: '16c09b79-f1f0-475f-8897-35814ed02a82' };
+  const shared = { config: { bots: [{ id: 'a', name: 'A', companionId: 'project-a', enabled: true, mode: 'project' }] }, key: null, file: null };
+  const host = makeHost(shared); t.after(() => host.manager.close());
+  assert.equal((await host.ui('save_execution', { project: 'C:/project', route: acpRoute })).ok, true);
+  assert.deepEqual(shared.config.execution.route, acpRoute);
+  assert.equal((await host.ui('save_bot_route', { id: 'a', mode: 'project', execution: { project: '', route: smartRoute } })).ok, true);
+  assert.deepEqual(shared.config.bots[0].execution.route, smartRoute);
+  const snapshot = (await host.ui('list_bindings')).result;
+  const nodes = mountSettings(snapshot, async action => action === 'list_bindings' ? { ok: true, result: snapshot } : { ok: true, result: { targets: [] } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(nodes.get('execution-summary').textContent, /gemini-4-neon（插件引擎） · high/);
+  assert.ok(nodes.get('bots').querySelectorAll('p').some(p => /独立模型：gemini-4-neon（智能路由） · high/.test(p.textContent)));
+  await host.tool('begin_login', { id: 'a' }); await host.tool('check_login', { id: 'a' });
+  assert.equal((await host.ui('upsert_binding', { id: 'a', name: 'A', companion_id: 'project-a', enabled: true })).ok, true);
+  const state = host.manager.bot('a');
+  const event = host.manager.ingest(state, state.generation, { message_id: 950, message_type: 1, from_user_id: 'wechat-peer', context_token: 'ctx-acp',
+    item_list: [{ type: 1, text_item: { text: '测试 ATY 模型' } }] }, false);
+  host.manager.notifyInbound(await host.manager.prepareInbound(event)); await host.drainEvents();
+  assert.equal(host.dispatches.length, 1);
+  assert.deepEqual(structuredClone(host.dispatches[0].route), smartRoute);
+});
+
+test('quiet background task failure reveals the task, sends Cindy error toast + badge, and notifies the WeChat user once', async t => {
+  const route = { agentKind: 'acp', providerId: 'acp-plugin:_root__cindy-antigravity-acp:agy', model: 'gemini-4-neon', effort: 'high', fastMode: false };
+  const hostTasks = new Map();
+  let runStatus = 'failed';
+  const shared = {
+    quietSupported: true,
+    taskOperations: ['create', 'get', 'send', 'getRun', 'setHidden', 'archive'],
+    hostTasks,
+    taskApi: {
+      create: async () => {
+        const task = { taskId: 'quiet-session-1', revision: 1, status: 'active', hidden: true };
+        hostTasks.set(task.taskId, task);
+        return { ...task };
+      },
+      send: async req => ({ taskId: req.taskId, runId: 'quiet-run-1' }),
+      getRun: async () => ({ taskId: 'quiet-session-1', runId: 'quiet-run-1', status: runStatus }),
+    },
+    config: {
+      execution: { project: 'C:/project', route },
+      bots: [{ id: 'a', name: '教练', companionId: 'project-a', enabled: true, mode: 'project', quiet: true }],
+    },
+    key: null,
+    file: null,
+  };
+  const host = makeHost(shared); t.after(() => host.manager.close());
+  await host.tool('list_bindings'); await host.tool('begin_login', { id: 'a' }); await host.tool('check_login', { id: 'a' });
+  const state = host.manager.bot('a');
+  const event = host.manager.ingest(state, state.generation, { message_id: 960, message_type: 1, from_user_id: 'wechat-peer', context_token: 'ctx-quiet',
+    item_list: [{ type: 1, text_item: { text: '你好教练' } }] }, false);
+  host.manager.notifyInbound(await host.manager.prepareInbound(event)); await host.drainEvents();
+  assert.equal(hostTasks.get('quiet-session-1').hidden, true);
+  await host.tickReceipt();
+  assert.equal(hostTasks.get('quiet-session-1').hidden, false);
+  assert.deepEqual(shared.taskOps, [['setHidden', 'quiet-session-1', false]]);
+  assert.equal(state.lastErrorCode, 'FAILED_WITHOUT_REPLY');
+  assert.equal(state.stats.rejected, 1);
+  assert.equal(state.stats.delivered, 0);
+  assert.equal(host.toasts.length, 1);
+  assert.equal(host.toasts[0].tone, 'error');
+  assert.match(host.toasts[0].text, /教练 · 模型执行失败，未回复微信，已显示到任务列表/);
+  assert.equal(host.badges.length, 1);
+  assert.equal(host.badges[0].unread, true);
+  assert.match(host.badges[0].summary, /教练：模型执行失败/);
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].peerId, 'wechat-peer');
+  assert.match(host.deliveries[0].text, /模型处理失败/);
+});
+
+test('Electron contextBridge stripped errors keep ROUTE_UNAVAILABLE via pipe, fail immediately without 13m retry, and notify Cindy + WeChat', async t => {
+  const route = { agentKind: 'acp', providerId: 'acp-plugin:_root__cindy-antigravity-acp:agy', model: 'gemini-4-neon', effort: 'high', fastMode: false };
+  const shared = {
+    quietSupported: true,
+    taskApi: {
+      // Simulate Electron contextBridge stripping `.code` on thrown convenience Errors.
+      create: async () => { throw new Error('Model route is unavailable'); },
+    },
+    pipeHandler: async msg => {
+      if (msg.type === 'tasks-request' && msg.kind === 'capabilities')
+        return { ok: true, data: { createPermissionMode: true, messageContext: true, messageAttachments: { kinds: ['image'] }, hiddenTasks: true, imProjects: true, imProjectOverrides: true } };
+      if (msg.type === 'tasks-request' && msg.kind === 'imProjects')
+        return { ok: true, data: { projects: [{ id: 'C:/project', directory: 'C:/project' }] } };
+      if (msg.type === 'tasks-request' && msg.kind === 'create')
+        return { ok: false, error: { code: 'ROUTE_UNAVAILABLE', message: 'Selected model route is unavailable', retryable: false } };
+      return {};
+    },
+    config: {
+      execution: { project: 'C:/project', route },
+      bots: [{ id: 'a', name: '璐璐', companionId: 'project-a', enabled: true, mode: 'project', quiet: true }],
+    },
+    key: null,
+    file: null,
+  };
+  const host = makeHost(shared); t.after(() => host.manager.close());
+  await host.tool('list_bindings'); await host.tool('begin_login', { id: 'a' }); await host.tool('check_login', { id: 'a' });
+  const state = host.manager.bot('a');
+  const event = host.manager.ingest(state, state.generation, { message_id: 970, message_type: 1, from_user_id: 'wechat-peer', context_token: 'ctx-route',
+    item_list: [{ type: 1, text_item: { text: '在吗' } }] }, false);
+  host.manager.notifyInbound(await host.manager.prepareInbound(event)); await host.drainEvents();
+  // Must fail immediately (no 3m/10m retry timer) with exact ROUTE_UNAVAILABLE error code.
+  assert.equal(host.timers.length, 0);
+  assert.equal(state.lastErrorCode, 'ROUTE_UNAVAILABLE');
+  assert.equal(host.toasts.length, 1);
+  assert.equal(host.toasts[0].tone, 'error');
+  assert.match(host.toasts[0].text, /璐璐 · 所选模型或引擎不可用/);
+  assert.equal(host.badges.length, 1);
+  assert.match(host.badges[0].summary, /璐璐：模型不可用/);
+  assert.equal(host.deliveries.length, 1);
+  assert.match(host.deliveries[0].text, /当前所选模型暂时不可用/);
+  const snapshot = (await host.ui('list_bindings')).result;
+  const card = renderSettings(snapshot);
+  assert.match(card.error, /所选模型、插件引擎或智能路由当前不可用/);
 });

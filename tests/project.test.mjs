@@ -197,3 +197,85 @@ test('an uncertain IM creation replays the original title after the Bot is renam
   assert.deepEqual(creates[1], creates[0]);
   router.reset();
 });
+
+test('ACP plugin engine routes (e.g. Antigravity) and smart modelGroup routes validate and pass through intact', async () => {
+  const acpRoute = { agentKind: 'acp', providerId: 'acp-plugin:_root__cindy-antigravity-acp:agy', model: 'gemini-4-neon', effort: 'high', fastMode: false };
+  const smartRoute = { ...acpRoute, modelGroup: '16c09b79-f1f0-475f-8897-35814ed02a82' };
+  const saved = validateConfig({
+    execution: { project: 'C:/project', route: acpRoute },
+    bots: [
+      { id: 'a', name: 'A', companionId: 'project-a', enabled: true, mode: 'project', quiet: true },
+      { id: 'b', name: 'B', companionId: 'project-b', enabled: true, mode: 'project', execution: { project: '', route: smartRoute } },
+    ],
+  });
+  const loaded = validateConfig(JSON.parse(JSON.stringify(saved)));
+  assert.deepEqual(loaded.execution.route, acpRoute);
+  assert.deepEqual(loaded.bots[1].execution.route, smartRoute);
+  assert.throws(() => validateConfig({ execution: { project: 'C:/project', route: { ...acpRoute, providerId: 'not-acp-prefix' } }, bots: [] }), { code: 'INVALID_CONFIG' });
+  assert.throws(() => validateConfig({ execution: { project: 'C:/project', route: { ...acpRoute, fastMode: true } }, bots: [] }), { code: 'INVALID_CONFIG' });
+  assert.throws(() => validateConfig({ execution: { project: 'C:/project', route: { ...acpRoute, modelGroup: '   ' } }, bots: [] }), { code: 'INVALID_CONFIG' });
+  assert.throws(() => validateConfig({ execution: { project: 'C:/project', route: { ...acpRoute, agentDeviceId: 'remote-pc' } }, bots: [] }), { code: 'INVALID_CONFIG' });
+
+  const created = [], sent = [];
+  const task = { taskId: 'quiet-acp', revision: 1, hidden: true, status: 'active' };
+  const router = new ReplyRouter({
+    targets: { resolve: async () => {}, send: async req => { sent.push(req); return { accepted: true, taskId: 'normal-smart' }; } },
+    tasks: { capabilities: async () => ({ ...quietCaps, messageContext: true, createPermissionMode: true }), imProjects,
+      create: async req => { created.push(req); return { ...task }; },
+      get: async () => ({ ...task }),
+      send: async req => ({ taskId: req.taskId, runId: req.requestKey }) },
+    rejectInbound: async () => {},
+  });
+  router.setConfig(loaded);
+  await router.receive({ requestId: 'r1', botConfigId: 'a', peerId: 'p1', text: 'hi', generation: 1 });
+  await router.receive({ requestId: 'r2', botConfigId: 'b', peerId: 'p2', text: 'hi', generation: 1 });
+  assert.deepEqual(created[0].imOverride.route, acpRoute);
+  assert.deepEqual(sent[0].route, smartRoute);
+  router.reset();
+});
+
+test('quiet run failure reveals hidden task, forgets reuse cache and emits detailed notifyIssue; ROUTE_UNAVAILABLE fails immediately', async () => {
+  const timers = [], issues = [], rejected = [], revealed = [];
+  const task = { taskId: 'quiet-fail-1', revision: 1, hidden: true, status: 'active' };
+  let createCalls = 0, runStatus = 'failed';
+  const router = new ReplyRouter({
+    tasks: {
+      capabilities: async () => ({ ...quietCaps, operations: ['create', 'get', 'send', 'getRun', 'setHidden'] }),
+      imProjects,
+      create: async () => { createCalls++; return { ...task, taskId: `quiet-fail-${createCalls}` }; },
+      get: async ({ taskId }) => ({ ...task, taskId }),
+      send: async req => ({ taskId: req.taskId, runId: `run-${createCalls}` }),
+      getRun: async ({ runId }) => ({ taskId: `quiet-fail-${createCalls}`, runId, status: runStatus }),
+      setHidden: async req => { revealed.push(req); return { ...task, hidden: req.hidden }; },
+    },
+    notifyIssue: async (...args) => { issues.push(args); return true; },
+    rejectInbound: async (...args) => rejected.push(args),
+    setTimer: callback => { const t = { callback }; timers.push(t); return t; },
+    clearTimer: t => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
+  });
+  router.setConfig(validateConfig({ ...config, bots: [{ ...config.bots[0], quiet: true }] }));
+  await router.receive({ requestId: 'q1', botConfigId: 'a', peerId: 'p1', text: 'hello', generation: 1 });
+  await timers.shift().callback();
+  assert.deepEqual(rejected, [['q1', 'FAILED_WITHOUT_REPLY']]);
+  assert.deepEqual(revealed, [{ taskId: 'quiet-fail-1', hidden: false }]);
+  assert.deepEqual(issues, [['a', 'unreplied', { code: 'FAILED_WITHOUT_REPLY', revealed: true, quiet: true }]]);
+  // Next message starts a fresh quiet task instead of reusing the revealed failed task.
+  runStatus = 'running';
+  await router.receive({ requestId: 'q2', botConfigId: 'a', peerId: 'p1', text: 'again', generation: 1 });
+  assert.equal(createCalls, 2);
+  router.reset();
+
+  // ROUTE_UNAVAILABLE fails immediately with zero retries and notifies in non-quiet mode too.
+  const routeIssues = [], routeRejected = [];
+  const nonQuiet = new ReplyRouter({
+    targets: { resolve: async () => {}, send: async () => { throw Object.assign(new Error('model unavailable'), { code: 'ROUTE_UNAVAILABLE' }); } },
+    tasks: { capabilities: async () => ({ messageContext: true, createPermissionMode: true }) },
+    notifyIssue: async (...args) => { routeIssues.push(args); return true; },
+    rejectInbound: async (...args) => routeRejected.push(args),
+  });
+  nonQuiet.setConfig(validateConfig(config));
+  await nonQuiet.receive({ requestId: 'nr1', botConfigId: 'a', peerId: 'p1', text: 'hello', generation: 1 });
+  assert.deepEqual(nonQuiet.pendingRetries(), []);
+  assert.deepEqual(routeRejected, [['nr1', 'ROUTE_UNAVAILABLE']]);
+  assert.deepEqual(routeIssues, [['a', 'dispatch', { code: 'ROUTE_UNAVAILABLE', quiet: false }]]);
+});

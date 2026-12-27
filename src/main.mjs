@@ -24,42 +24,111 @@ let startupError = null;
 let pendingConfiguration = false;
 const uiCalls = new Map();
 const memoryCalls = new Map();
-const quietNoticeRetries = new Map();
-let quietNoticeTimer;
+const issueNoticeRetries = new Map();
+let issueNoticeTimer;
+// Electron contextBridge strips custom `.code` properties from rejected Errors
+// thrown by convenience wrappers like cindy.tasks.create / cindy.targets.send.
+// Prefer the public pipe envelope so Host error codes survive intact.
+function wrapPipeApi(raw, requestType) {
+  if (!raw || typeof cindy.send !== 'function') return raw;
+  // Electron contextBridge freezes exposed objects; use a plain Proxy target so
+  // non-configurable data property invariants never throw on method wrapping.
+  return new Proxy({}, {
+    get(_target, prop) {
+      const fallback = raw[prop];
+      if (typeof prop !== 'string' || typeof fallback !== 'function') return fallback;
+      return async (params = {}) => {
+        const response = await cindy.send({ ...params, type: requestType, kind: prop });
+        if (response && typeof response === 'object' && typeof response.ok === 'boolean') {
+          if (response.ok) return response.data;
+          const error = new Error(response.error?.message || 'Host request failed');
+          error.code = response.error?.code || 'HOST_NOT_READY';
+          if (response.error?.retryable === true) error.retryable = true;
+          throw error;
+        }
+        return fallback.call(raw, params);
+      };
+    },
+  });
+}
+const hostTasks = wrapPipeApi(cindy.tasks, 'tasks-request');
+const hostTargets = wrapPipeApi(cindy.targets, 'targets-request');
+function issueNoticeContent(name, issue, detail = {}) {
+  const code = detail.code;
+  const location = detail.revealed ? '，已显示到任务列表。'
+    : detail.quiet ? '，请在微信伙伴详情的「后台任务」中检查。' : '，请在 Cindy 中查看状态。';
+  if (issue === 'waiting') {
+    return { tone: 'warning', text: `${name} · 微信消息等待确认，请在微信伙伴详情的「后台任务」中处理。`,
+      summary: `${name}：等待确认` };
+  }
+  if (issue === 'reply') {
+    return { tone: 'error', text: `${name} · 微信回传结果未确认，请先检查微信中的回复。`,
+      summary: `${name}：微信回传未确认` };
+  }
+  if (issue === 'dispatch') {
+    if (code === 'ROUTE_UNAVAILABLE')
+      return { tone: 'error', text: `${name} · 所选模型或引擎不可用，请打开微信伙伴重新选择模型。`,
+        summary: `${name}：模型不可用` };
+    if (code === 'CONFIRMATION_REQUIRED')
+      return { tone: 'warning', text: `${name} · 项目权限需重新确认，请在微信伙伴重开静默运行。`,
+        summary: `${name}：权限需重新确认` };
+    if (code === 'QUIET_PROJECT_UNAVAILABLE')
+      return { tone: 'error', text: `${name} · 项目未出现在 IM 项目列表，请检查项目设置。`,
+        summary: `${name}：项目暂不可用` };
+    if (code === 'MEMORY_READ_FAILED')
+      return { tone: 'error', text: `${name} · Bot 记忆读取失败，请在微信伙伴检查或清空记忆。`,
+        summary: `${name}：记忆读取失败` };
+    return { tone: 'error', text: `${name} · 微信消息转交模型失败，请打开微信伙伴设置查看状态。`,
+      summary: `${name}：消息转交失败` };
+  }
+  if (code === 'FAILED_WITHOUT_REPLY')
+    return { tone: 'error', text: `${name} · 模型执行失败，未回复微信${location}`,
+      summary: `${name}：模型执行失败` };
+  if (code === 'INTERRUPTED_WITHOUT_REPLY')
+    return { tone: 'error', text: `${name} · 模型处理被中断，未回复微信${location}`,
+      summary: `${name}：模型处理被中断` };
+  if (code === 'REQUEST_EXPIRED')
+    return { tone: 'error', text: `${name} · 微信请求处理超时未回复${location}`,
+      summary: `${name}：处理超时未回复` };
+  if (code === 'CANCELLED_WITHOUT_REPLY')
+    return { tone: 'warning', text: `${name} · 处理已取消，未回复微信${location}`,
+      summary: `${name}：处理已取消` };
+  return { tone: 'warning', text: `${name} · 微信消息未收到回复${location}`,
+    summary: `${name}：未收到回复` };
+}
 async function node(method, params = {}, msg) {
   const response = await cindy.node.request({ method, params, timeoutMs: method === 'reply' || method === 'auth/check' ? 120000 : 45000,
     ...(method === 'reply' ? { maxTotalMs: 240000 } : {}),
     ...(msg?.type === 'tool-call' ? { callId: msg.callId, cancelWithCall: true } : {}) });
   return unwrapNode(response);
 }
-const router = new ReplyRouter({ targets: cindy.targets, tasks: cindy.tasks, readImages: readGrantedImages,
+const router = new ReplyRouter({ targets: hostTargets, tasks: hostTasks, readImages: readGrantedImages,
   quietGrant: (id, execution) => {
     const record = quietGrants.get(id);
     return record?.project === execution.project && record.permissionMode === execution.permissionMode ? record.grant : undefined;
   },
-  notifyQuietIssue: async (id, issue) => {
+  notifyIssue: async (id, issue, detail) => {
     const name = config.bots.find(bot => bot.id === id)?.name ?? '微信 Bot';
-    const messages = {
-      dispatch: '微信消息转交失败，请打开微信伙伴设置查看状态。',
-      waiting: '微信消息等待确认，请在微信伙伴详情的「后台任务」中处理。',
-      unreplied: '微信消息未收到回复，请在微信伙伴详情的「后台任务」中检查。',
-      reply: '微信回传结果未确认，请先检查微信中的回复。',
-    };
-    const text = `${name} · ${messages[issue]}`;
-    if (quietNoticeTimer !== undefined) {
-      if (issue !== 'waiting') quietNoticeRetries.set(id, text);
+    const { tone, text, summary } = issueNoticeContent(name, issue, detail);
+    if (typeof cindy.send === 'function')
+      void cindy.send({ type: 'badge', unread: true, summary: summary.slice(0, 80) }).catch(() => {});
+    if (issueNoticeTimer !== undefined) {
+      if (issue !== 'waiting') issueNoticeRetries.set(id, { tone, text });
       return false;
     }
-    const result = await cindy.send({ type: 'notify', tone: 'warning', text });
+    const result = await cindy.send({ type: 'notify', tone, text });
     if (result?.ok === true) return true;
-    if (issue === 'waiting' || !result?.message?.startsWith('提示过于频繁')) return false;
-    quietNoticeRetries.set(id, text);
-    if (quietNoticeTimer === undefined) quietNoticeTimer = globalThis.setTimeout(() => {
-      const batch = [...quietNoticeRetries.values()];
-      quietNoticeRetries.clear();
-      quietNoticeTimer = undefined;
-      const retryText = batch.length === 1 ? batch[0] : `${batch.length} 个微信 Bot 有异常，请查看微信伙伴设置或「后台任务」。`;
-      void cindy.send({ type: 'notify', tone: 'warning', text: retryText }).catch(() => {});
+    const rateLimited = typeof result?.message === 'string' && /频繁|rate/i.test(result.message);
+    if (issue === 'waiting' || !rateLimited) return false;
+    issueNoticeRetries.set(id, { tone, text });
+    if (issueNoticeTimer === undefined) issueNoticeTimer = globalThis.setTimeout(() => {
+      const batch = [...issueNoticeRetries.values()];
+      issueNoticeRetries.clear();
+      issueNoticeTimer = undefined;
+      if (!batch.length) return;
+      const retryTone = batch.some(item => item.tone === 'error') ? 'error' : 'warning';
+      const retryText = batch.length === 1 ? batch[0].text : `${batch.length} 个微信 Bot 处理失败或异常，请打开微信伙伴查看。`;
+      void cindy.send({ type: 'notify', tone: retryTone, text: retryText }).catch(() => {});
     }, 5100);
     return false;
   },
@@ -84,7 +153,7 @@ const router = new ReplyRouter({ targets: cindy.targets, tasks: cindy.tasks, rea
   },
   nodeReply: (params, msg) => replyWithImages(node, params, msg), rejectInbound: (requestId, code) => node('reject', { requestId, code }) });
 const store = new StateStore({ fs: request => cindy.fs(request), node });
-const guides = new BindingGuides({ targets: cindy.targets, persist: () => writeConfig(config),
+const guides = new BindingGuides({ targets: hostTargets, persist: () => writeConfig(config),
   bindSession: (...args) => router.bindSession(...args),
   assertIdle: bot => { if (router.current.has(bot.id)) fail('GUIDE_BUSY', '请等当前微信请求结束，再发送伙伴说明。'); } });
 async function writeConfig(next, grants = quietGrants) {
@@ -104,7 +173,7 @@ function sweepArchive({ force = false } = {}) {
     if (sessionStoreError) return { archived: 0, skipped: true };
     const result = await archiveExpiredProjectSessions({
       store: projectSessions,
-      tasks: cindy.tasks,
+      tasks: hostTasks,
       send: typeof cindy.tasks?.get === 'function' && typeof cindy.send === 'function' ? req => cindy.send(req) : undefined,
       fs: request => cindy.fs(request),
       archiveDays: archiveDaysOf(config.execution),
@@ -122,12 +191,12 @@ function scheduleArchiveSweep(options) {
   void sweepArchive(options).catch(() => {});
 }
 async function targetsReady() {
-  if (typeof cindy.targets?.capabilities !== 'function') fail('UNSUPPORTED_CAPABILITY', '当前 Cindy 不支持指定伙伴，请更新宿主。');
-  const caps = await cindy.targets.capabilities({});
+  if (typeof hostTargets?.capabilities !== 'function') fail('UNSUPPORTED_CAPABILITY', '当前 Cindy 不支持指定伙伴，请更新宿主。');
+  const caps = await hostTargets.capabilities({});
   if (caps?.delegation?.execution !== true) fail('UNSUPPORTED_CAPABILITY', '伙伴委派执行接口不可用，请检查宿主版本与授权。');
 }
 async function quietSupported() {
-  return supportsQuiet(await cindy.tasks?.capabilities?.({}));
+  return supportsQuiet(await hostTasks?.capabilities?.({}));
 }
 async function readConfig() {
   const response = await fetch('/kv'); if (!response.ok) fail('CONFIG_READ_FAILED', '无法读取插件配置。');
@@ -195,8 +264,8 @@ async function save(next, prepareIds = []) {
   next = validateConfig(next);
   for (const bot of next.bots.filter(bot => bot.enabled)) {
     const execution = botExecution(bot, next.execution);
-    if (execution) await cindy.targets.resolve({ target: { kind: 'project', id: execution.project } });
-    else if (!botProjectMode(bot, next.execution)) { await targetsReady(); await cindy.targets.resolve({ target: { kind: 'bot', id: bot.companionId } }); }
+    if (execution) await hostTargets.resolve({ target: { kind: 'project', id: execution.project } });
+    else if (!botProjectMode(bot, next.execution)) { await targetsReady(); await hostTargets.resolve({ target: { kind: 'bot', id: bot.companionId } }); }
   }
   await writeConfig(next);
   for (const bot of config.bots) {
@@ -225,34 +294,26 @@ async function snapshot() {
     catch (error) { startupError = { code: error.code ?? 'NODE_START_FAILED', message: error.message }; activeInstance = null; restoreWanted = true; }
   }
   if (!activeInstance && !booting && !startupError) void init().catch(() => {});
-if (typeof globalThis.setInterval === 'function') {
-  const archiveTimer = globalThis.setInterval(() => { scheduleArchiveSweep(); }, ARCHIVE_POLL_INTERVAL_MS);
-  archiveTimer?.unref?.();
-}
   let companions = [], capabilityError = null;
-  try { companions = (await cindy.targets.list({ targetKind: 'bot' })).targets; }
+  try { companions = (await hostTargets.list({ targetKind: 'bot' })).targets; }
   catch (err) { capabilityError = { code: err.code ?? 'TARGET_UNAVAILABLE', message: '伙伴列表不可用，仍可停用或删除已有绑定。' }; }
   const bindingGuides = [];
   for (const bot of config.bots) if (!botProjectMode(bot, config.execution)) bindingGuides.push(await guides.refresh(bot));
   const canRunQuietly = config.bots.length > 0 && await quietSupported().catch(() => false);
   scheduleArchiveSweep();
-  return { plugin: { id: 'wechat-companion', name: '微信伙伴', version: '0.4.8' }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map(bot => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), canRunQuietly, quietWaiting: router.waitingQuietBots(), recoveryError, capabilityError, storageWarning: store.lastWarning };
+  return { plugin: { id: 'wechat-companion', name: '微信伙伴', version: '0.4.9' }, config, runtime, nodeStarting: booting, companions, bindingGuides, memories: config.bots.map(bot => ({ ...memories.status(bot.id), error: memoryErrors[bot.id] })), startupError, dispatchRetries: router.pendingRetries(), canRunQuietly, quietWaiting: router.waitingQuietBots(), recoveryError, capabilityError, storageWarning: store.lastWarning };
 }
 async function command(action, args = {}, msg) {
   await loadConfig();
   if (!['rename_bot', 'save_bot_route', 'retry_connection', 'pick_project', 'list_projects', 'pick_model', 'save_execution', 'clear_memory', 'list_bindings'].includes(action)) await init();
   switch (action) {
-    case 'retry_connection': startupError = null; restoreWanted = true; void init().catch(() => {});
-if (typeof globalThis.setInterval === 'function') {
-  const archiveTimer = globalThis.setInterval(() => { scheduleArchiveSweep(); }, ARCHIVE_POLL_INTERVAL_MS);
-  archiveTimer?.unref?.();
-} return snapshot();
-    case 'list_projects': return cindy.targets.list({ targetKind: 'project' });
+    case 'retry_connection': startupError = null; restoreWanted = true; void init().catch(() => {}); return snapshot();
+    case 'list_projects': return hostTargets.list({ targetKind: 'project' });
     case 'pick_project': {
       if (typeof cindy.workspace !== 'function') fail('UNSUPPORTED_CAPABILITY', '当前 Cindy 不支持选择项目目录，请更新后重试。');
       const picked = await cindy.workspace({ kind: 'ensure-session', mode: 'pick', title: '微信伙伴默认项目', focus: false, ...(msg?.mobilePageId ? { mobilePageId: msg.mobilePageId } : {}) });
       if (!picked.ok) return picked;
-      const listed = await cindy.targets.list({ targetKind: 'task' });
+      const listed = await hostTargets.list({ targetKind: 'task' });
       const project = listed.targets.find(target => target.id === picked.sessionId)?.detail;
       if (!project) fail('TARGET_UNAVAILABLE', '目录已选择，但项目尚未登记。请在 Cindy 添加该项目后刷新列表。');
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -284,17 +345,17 @@ if (typeof globalThis.setInterval === 'function') {
       const next = validateConfig({ ...config, bots: config.bots.map(item => item.id === bot.id ? bot : item) });
       if (args.quiet !== undefined && !botProjectMode(bot, next.execution))
         fail('INVALID_CONFIG', '仅项目模式支持静默运行。');
-      if (bot.mode === 'companion') await cindy.targets.resolve({ target: { kind: 'bot', id: bot.companionId } });
+      if (bot.mode === 'companion') await hostTargets.resolve({ target: { kind: 'bot', id: bot.companionId } });
       const execution = botExecution(bot, next.execution);
       if (execution && (args.quiet !== false || args.mode !== undefined || args.execution !== undefined))
-        await cindy.targets.resolve({ target: { kind: 'project', id: execution.project } });
+        await hostTargets.resolve({ target: { kind: 'project', id: execution.project } });
       const grants = new Map(quietGrants);
       if (args.quiet !== undefined) grants.delete(bot.id);
       if (args.quiet === true) {
         if (!await quietSupported()) fail('QUIET_UNAVAILABLE', '当前 Cindy 不支持创建 IM 后台任务。');
         if (!execution) fail('INVALID_CONFIG', '请先为此 Bot 选择项目和模型。');
-        const imProject = await quietProject(cindy.tasks, execution.project);
-        const result = await cindy.tasks.confirmImPermission({ imProject, permissionMode: execution.permissionMode,
+        const imProject = await quietProject(hostTasks, execution.project);
+        const result = await hostTasks.confirmImPermission({ imProject, permissionMode: execution.permissionMode,
           conversation: { label: bot.name, kind: 'direct' }, ...(msg?.mobilePageId ? { mobilePageId: msg.mobilePageId } : {}) });
         if (result?.granted !== true) fail('CONFIRMATION_REQUIRED', '未确认权限，静默运行设置未更改。');
         if (result.grant) grants.set(bot.id, { project: execution.project, permissionMode: execution.permissionMode, grant: result.grant });
@@ -305,7 +366,7 @@ if (typeof globalThis.setInterval === 'function') {
     }
     case 'save_execution': {
       const next = validateConfig({ ...config, execution: { project: '', route: null, ...config.execution, ...args } });
-      if (next.execution.project) await cindy.targets.resolve({ target: { kind: 'project', id: next.execution.project } });
+      if (next.execution.project) await hostTargets.resolve({ target: { kind: 'project', id: next.execution.project } });
       let needsConfigure = false;
       if (executionReady(next.execution)) for (const bot of next.bots) if (!bot.companionId && bot.mode !== 'companion') {
         bot.companionId = `project-${bot.id}`; needsConfigure = true;
@@ -423,10 +484,6 @@ cindy.onHostMessage(async msg => {
   if (msg.type === 'event' && msg.name === 'node-status') {
     if (msg.state === 'crashed' || msg.state === 'stopped') { restoreWanted = true; activeInstance = null; inboundImages.clear(); router.reset(); }
     if (msg.state === 'starting' && restoreWanted && !booting) void init().catch(() => {});
-if (typeof globalThis.setInterval === 'function') {
-  const archiveTimer = globalThis.setInterval(() => { scheduleArchiveSweep(); }, ARCHIVE_POLL_INTERVAL_MS);
-  archiveTimer?.unref?.();
-}
     return;
   }
   if (msg.type === 'event' && msg.name === 'node-notification' && msg.params?.instanceId !== activeInstance) return;

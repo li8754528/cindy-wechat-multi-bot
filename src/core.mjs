@@ -32,7 +32,8 @@ export function validateConfig(value) {
 // Neither path reads companion history.
 const DISPATCH_RETRY_DELAYS = [3 * 60000, 10 * 60000];
 const NON_RETRYABLE_DISPATCH = new Set(['MEMORY_READ_FAILED', 'SESSION_STORE_FAILED', 'PERMISSION_DENIED', 'UNSUPPORTED_CAPABILITY', 'QUIET_UNAVAILABLE', 'INVALID_PARAMS',
-  'INVALID_INPUT', 'BINDING_CHANGED', 'STALE_CONNECTION', 'REQUEST_EXPIRED', 'REQUEST_KEY_CONFLICT', 'SUPERSEDED', 'TARGET_NOT_HIDDEN',
+  'INVALID_INPUT', 'INVALID_REQUEST', 'ROUTE_UNAVAILABLE', 'TASK_NOT_FOUND', 'IDEMPOTENCY_CONFLICT',
+  'BINDING_CHANGED', 'STALE_CONNECTION', 'REQUEST_EXPIRED', 'REQUEST_KEY_CONFLICT', 'SUPERSEDED', 'TARGET_NOT_HIDDEN',
   'QUIET_PROJECT_UNAVAILABLE', 'CONFIRMATION_REQUIRED', 'REVISION_CONFLICT', 'PROJECT_MISMATCH']);
 const taskTerminal = { completed: 'COMPLETED_WITHOUT_REPLY', failed: 'FAILED_WITHOUT_REPLY',
   cancelled: 'CANCELLED_WITHOUT_REPLY', interrupted: 'INTERRUPTED_WITHOUT_REPLY' };
@@ -41,12 +42,13 @@ const matchesTarget = (receipt, entry) => entry.dispatchTarget ? receipt.target?
   : receipt.target?.kind === 'bot' && receipt.target.id === entry.companionId;
 export class ReplyRouter {
   constructor({ targets, tasks, nodeReply, rejectInbound, readImages = async () => [], beforeDispatch = async () => {}, onProjectSession = async () => {},
-    notifyQuietIssue = async () => false, quietGrant = () => undefined,
+    notifyIssue, notifyQuietIssue = async () => false, quietGrant = () => undefined,
     setTimer = (...args) => globalThis.setTimeout(...args),
     clearTimer = (...args) => globalThis.clearTimeout(...args), now = Date.now }) {
     this.targets = targets; this.nodeReply = nodeReply; this.rejectInbound = rejectInbound;
     this.tasks = tasks; this.readImages = readImages; this.beforeDispatch = beforeDispatch;
     this.onProjectSession = onProjectSession;
+    this.notifyIssue = notifyIssue;
     this.notifyQuietIssue = notifyQuietIssue;
     this.quietGrant = quietGrant;
     this.setTimer = setTimer; this.clearTimer = clearTimer; this.now = now;
@@ -261,10 +263,25 @@ export class ReplyRouter {
     if (entry.interactions.has(requestId)) return;
     entry.interactions.add(requestId);
   }
-  async reportQuietIssue(entry, issue) {
-    if (!entry.execution?.quiet) return false;
-    try { return await this.notifyQuietIssue(entry.botConfigId, issue); }
-    catch { return false; } // Notification failure must not affect dispatch or WeChat delivery.
+  async revealQuietTask(entry) {
+    if (!entry.execution?.quiet || !entry.sessionId || typeof this.tasks?.setHidden !== 'function') return false;
+    try {
+      const caps = await this.tasks.capabilities?.({});
+      if (caps?.hiddenTasks !== true || !Array.isArray(caps.operations) || !caps.operations.includes('setHidden')) return false;
+      await this.tasks.setHidden({ taskId: entry.sessionId, hidden: false });
+      this.forgetProjectSession(entry.sessionId);
+      return true;
+    } catch { return false; }
+  }
+  async reportIssue(entry, issue, detail = {}) {
+    const quiet = entry.execution?.quiet === true;
+    if (issue === 'waiting' && !quiet) return false;
+    try {
+      if (typeof this.notifyIssue === 'function')
+        return await this.notifyIssue(entry.botConfigId, issue, { ...detail, quiet });
+      if (!quiet) return false;
+      return await this.notifyQuietIssue(entry.botConfigId, issue);
+    } catch { return false; } // Notification failure must not affect dispatch or WeChat delivery.
   }
   async dispatchFailed(entry, error) {
     if (['cancelled', 'superseded', 'withdrawing'].includes(entry.state) || this.requests.get(entry.requestId) !== entry) return;
@@ -290,7 +307,7 @@ export class ReplyRouter {
       : error.code ?? 'DISPATCH_FAILED';
     try { await this.rejectInbound(entry.requestId, code); } catch { /* Locally closed even if Node is unavailable. */ }
     finally { entry.finish(); }
-    if (code !== 'BINDING_CHANGED') void this.reportQuietIssue(entry, 'dispatch');
+    if (code !== 'BINDING_CHANGED') await this.reportIssue(entry, 'dispatch', { code });
   }
   async dispatch(entry) {
     await this.beforeDispatch(entry);
@@ -430,7 +447,8 @@ export class ReplyRouter {
     if (!this.receiptActive(entry) || entry.replyKey !== undefined) return;
     entry.state = state; entry.finish();
     try { await this.rejectInbound(entry.requestId, code); } catch { /* Closed locally; never claim delivery. */ }
-    void this.reportQuietIssue(entry, 'unreplied');
+    const revealed = await this.revealQuietTask(entry);
+    await this.reportIssue(entry, 'unreplied', { code, revealed });
   }
   async pollReceipt(entry) {
     if (!this.receiptActive(entry)) return;
@@ -444,7 +462,7 @@ export class ReplyRouter {
         if (run?.runId === entry.runId && run.taskId === entry.sessionId && code)
           await this.closeUnreplied(entry, 'settled', code);
         else if (this.receiptActive(entry) && entry.interactions?.size && !entry.waitingNotified)
-          entry.waitingNotified = await this.reportQuietIssue(entry, 'waiting');
+          entry.waitingNotified = await this.reportIssue(entry, 'waiting');
         this.scheduleReceipt(entry); return;
       }
       const receipt = await this.targets.get({ requestKey: entry.requestKey });
@@ -528,7 +546,7 @@ export class ReplyRouter {
       if (!submitted && entry.state === 'accepted') { entry.replyKey = undefined; entry.replyPromise = undefined; }
       else {
         entry.state = error.code === 'IMAGE_UPLOAD_FAILED' ? 'rejected' : 'uncertain'; entry.finish();
-        void this.reportQuietIssue(entry, error.code === 'IMAGE_UPLOAD_FAILED' ? 'unreplied' : 'reply');
+        void this.reportIssue(entry, error.code === 'IMAGE_UPLOAD_FAILED' ? 'unreplied' : 'reply', { code: error.code });
       }
       throw error;
     }

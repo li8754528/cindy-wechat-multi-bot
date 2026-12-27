@@ -41,10 +41,18 @@ export function projectSettings(value) {
   if (value.permissionMode && !['ask','auto','bypassPermissions'].includes(value.permissionMode)) fail('INVALID_CONFIG', '无效权限。');
   const r = value.route;
   if (r === undefined || r === null) return { project: value.project.trim(), route: null, ...options };
-  if (!r || !['cc', 'codex', 'pi'].includes(r.agentKind) ||
-      typeof r.providerId !== 'string' || typeof r.model !== 'string' || !r.model ||
-      typeof r.effort !== 'string' || ![true, false, 'ultrafast'].includes(r.fastMode) || r.agentDeviceId)
-    fail('INVALID_CONFIG', '请通过模型选择器选择本机模型和推理档位。');
+  const validText = (text, max) => typeof text === 'string' && text.trim().length > 0 && text.length <= max;
+  if (!r || typeof r !== 'object' || Array.isArray(r) ||
+      !['cc', 'codex', 'pi', 'acp'].includes(r.agentKind) ||
+      !validText(r.providerId, 128) ||
+      (r.agentKind === 'acp' && (!r.providerId.startsWith('acp-plugin:') || r.fastMode !== false)) ||
+      !validText(r.model, 256) ||
+      typeof r.effort !== 'string' || r.effort.length > 32 ||
+      ![true, false, 'ultrafast'].includes(r.fastMode) ||
+      (r.modelGroup !== undefined && !validText(r.modelGroup, 128)) ||
+      r.agentDeviceId)
+    fail('INVALID_CONFIG', '请通过模型选择器选择本机模型、插件引擎或智能路由。');
   return { project: value.project, ...options, route: { agentKind: r.agentKind, providerId: r.providerId,
-    model: r.model, effort: r.effort, fastMode: r.fastMode } };
+    model: r.model, effort: r.effort, fastMode: r.fastMode,
+    ...(r.modelGroup !== undefined ? { modelGroup: r.modelGroup } : {}) } };
 }
